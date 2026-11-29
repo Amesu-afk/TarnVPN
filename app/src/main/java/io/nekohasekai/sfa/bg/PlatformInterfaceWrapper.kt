@@ -52,6 +52,8 @@ interface PlatformInterfaceWrapper : PlatformInterface {
         error("invalid argument")
     }
 
+    override fun useProcFS(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+
     @RequiresApi(Build.VERSION_CODES.Q)
     override fun findConnectionOwner(
         ipProtocol: Int,
@@ -60,33 +62,57 @@ interface PlatformInterfaceWrapper : PlatformInterface {
         destinationAddress: String,
         destinationPort: Int,
     ): ConnectionOwner {
-        try {
-            val uid =
-                Application.connectivity.getConnectionOwnerUid(
-                    ipProtocol,
-                    InetSocketAddress(sourceAddress, sourcePort),
-                    InetSocketAddress(destinationAddress, destinationPort),
-                )
-            if (uid == Process.INVALID_UID) error("android: connection owner not found")
-            val packages = Application.packageManager.getPackagesForUid(uid)
-            val owner = ConnectionOwner()
-            owner.userId = uid
-            owner.userName = packages?.firstOrNull() ?: ""
-            owner.setAndroidPackageNames(StringArray(packages?.toList()?.iterator() ?: emptyList<String>().iterator()))
-            return owner
+        val uid = try {
+            Application.connectivity.getConnectionOwnerUid(
+                ipProtocol,
+                InetSocketAddress(sourceAddress, sourcePort),
+                InetSocketAddress(destinationAddress, destinationPort),
+            )
         } catch (e: Exception) {
-            Log.e("PlatformInterface", "getConnectionOwnerUid", e)
-            e.printStackTrace(System.err)
-            throw e
+            // A failed lookup must not become a proxy-capable flow with no ProcessInfo.
+            Log.w("PlatformInterface", "getConnectionOwnerUid failed", e)
+            return unknownOwner(Process.INVALID_UID)
+        } catch (e: LinkageError) {
+            // API 29 method absent on legacy Android runtimes.
+            Log.w("PlatformInterface", "getConnectionOwnerUid unavailable", e)
+            return unknownOwner(Process.INVALID_UID)
         }
+        if (uid == Process.INVALID_UID) return unknownOwner(uid)
+        val packages = try {
+            Application.packageManager.getPackagesForUid(uid)?.toList().orEmpty()
+        } catch (e: Exception) {
+            Log.w("PlatformInterface", "getPackagesForUid failed", e)
+            return unknownOwner(uid)
+        } catch (e: LinkageError) {
+            Log.w("PlatformInterface", "getPackagesForUid unavailable", e)
+            return unknownOwner(uid)
+        }
+        val marker = SplitTunnelPolicy.markerFor(uid, packages)
+        val owner = ConnectionOwner()
+        owner.userId = uid
+        owner.userName = marker.ifEmpty { packages.first() }
+        // Carry the marker in both fields. Older libbox builds only propagate
+        // androidPackageNames to the core, and the route guard matches either.
+        owner.setAndroidPackageNames(
+            StringArray(
+                (if (marker.isEmpty()) packages else listOf(marker)).iterator(),
+            ),
+        )
+        return owner
+    }
+
+    private fun unknownOwner(uid: Int): ConnectionOwner = ConnectionOwner().apply {
+        userId = uid
+        userName = UNKNOWN_OWNER_USER
+        setAndroidPackageNames(StringArray(listOf(UNKNOWN_OWNER_USER).iterator()))
     }
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
-        DefaultNetworkMonitor.setListener(listener)
+        DefaultNetworkMonitor.setListener(this, listener)
     }
 
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
-        DefaultNetworkMonitor.setListener(null)
+        DefaultNetworkMonitor.setListener(this, null)
     }
 
     override fun getInterfaces(): NetworkInterfaceIterator {

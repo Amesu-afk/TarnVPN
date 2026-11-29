@@ -8,6 +8,7 @@ import io.nekohasekai.sfa.Application
 import io.nekohasekai.sfa.R
 import io.nekohasekai.sfa.bg.BoxService
 import io.nekohasekai.sfa.compose.screen.configuration.readProfileBytes
+import io.nekohasekai.sfa.constant.Status
 import io.nekohasekai.sfa.database.Profile
 import io.nekohasekai.sfa.database.ProfileManager
 import io.nekohasekai.sfa.database.Settings
@@ -803,6 +804,8 @@ object TarnServerRepository {
 
     /** TCP connect time in milliseconds, or null when the endpoint refuses/times out. */
     suspend fun probe(entry: ServerEntry, timeoutMs: Int = 3000): Int? {
+        val status = BoxService.tunnelStatus
+        if (status != null && status != Status.Stopped) return null
         val host = entry.host ?: return null
         if (entry.port <= 0) return null
         // The endpoint speaks UDP; a TCP handshake to its port measures

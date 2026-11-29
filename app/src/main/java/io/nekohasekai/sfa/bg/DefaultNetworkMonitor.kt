@@ -10,10 +10,15 @@ object DefaultNetworkMonitor {
 
     @Volatile
     var defaultNetwork: Network? = null
+
+    private val listenerLock = Any()
+    private var listenerOwner: Any? = null
+
+    @Volatile
     private var listener: InterfaceUpdateListener? = null
 
-    suspend fun start() {
-        DefaultNetworkListener.start(this) {
+    suspend fun start(owner: Any) {
+        DefaultNetworkListener.start(owner) {
             defaultNetwork = it
             checkDefaultInterfaceUpdate(it)
         }
@@ -24,8 +29,8 @@ object DefaultNetworkMonitor {
         }
     }
 
-    suspend fun stop() {
-        DefaultNetworkListener.stop(this)
+    suspend fun stop(owner: Any) {
+        DefaultNetworkListener.stop(owner)
     }
 
     suspend fun require(): Network {
@@ -36,7 +41,12 @@ object DefaultNetworkMonitor {
         return DefaultNetworkListener.get()
     }
 
-    fun setListener(listener: InterfaceUpdateListener?) {
+    fun setListener(owner: Any, listener: InterfaceUpdateListener?) = synchronized(listenerLock) {
+        // A destroyed CommandServer may finish closing after its replacement has already
+        // published a new listener. Only the owner that installed the current listener may
+        // clear it; otherwise old teardown silently disables network updates for the new VPN.
+        if (listener == null && listenerOwner !== owner) return@synchronized
+        listenerOwner = if (listener == null) null else owner
         this.listener = listener
         checkDefaultInterfaceUpdate(defaultNetwork)
     }

@@ -9,6 +9,7 @@ import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.sfa.database.Profile
 import io.nekohasekai.sfa.database.ProfileManager
 import io.nekohasekai.sfa.ktx.unwrap
+import io.nekohasekai.sfa.utils.ClientConfigSanitizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -160,8 +161,8 @@ class EditProfileContentViewModel(private val profileId: Long, initialIsReadOnly
             try {
                 _uiState.update { it.copy(isCheckingConfig = true) }
 
-                // Check configuration
-                Libbox.checkConfig(content)
+                // Apply the same fail-closed policy used when the editor is saved.
+                Libbox.checkConfig(ClientConfigSanitizer.sanitize(content))
 
                 // Configuration is valid, clear any error
                 _uiState.update {
@@ -230,9 +231,10 @@ class EditProfileContentViewModel(private val profileId: Long, initialIsReadOnly
                         editor?.text?.toString() ?: ""
                     }
 
-                // Save to file without validation
+                val sanitized = ClientConfigSanitizer.sanitize(currentContent)
+                Libbox.checkConfig(sanitized)
                 profile?.let { p ->
-                    File(p.typed.path).writeText(currentContent)
+                    File(p.typed.path).writeText(sanitized)
                 }
 
                 _uiState.update {

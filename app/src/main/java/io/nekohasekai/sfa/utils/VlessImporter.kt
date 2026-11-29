@@ -1,10 +1,15 @@
 package io.nekohasekai.sfa.utils
 
 import android.net.Uri
+import android.os.Build
 import android.util.Base64
+import io.nekohasekai.sfa.BuildConfig
+import io.nekohasekai.sfa.bg.EXCLUDED_OWNER_USER
+import io.nekohasekai.sfa.bg.UNKNOWN_OWNER_USER
 import io.nekohasekai.sfa.database.Settings
 import io.nekohasekai.sfa.tarn.data.DnsOption
 import io.nekohasekai.sfa.tarn.data.TarnDns
+import io.nekohasekai.sfa.vendor.Vendor
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -45,8 +50,20 @@ object VlessImporter {
      *     base64 decode (it produced an unreadable method and the core refused the profile
      *     with "unknown method"); oversized subscriptions now import their first
      *     [MAX_SUBSCRIPTION_SERVERS] entries instead of failing outright.
+     * 15 — a route rule sends TUN flows whose UID Android cannot resolve out the real
+     *     interface instead of the proxy, so an app excluded from split tunneling cannot
+     *     reach the proxy by binding a socket to tun0 and learn the server's exit IP.
+     * 16 — the split-tunnel guard mirrors the VpnService selection with a package
+     *     snapshot stored in each profile.
+     * 17 — the guard uses stable owner markers and a runtime allow/exclude policy,
+     *     so newly installed apps and browser migration cannot leave a stale profile
+     *     rule; raw TUN profiles receive the same in-memory protection.
+     * 18 — with split tunneling enabled, unattributed TUN flows are rejected instead of
+     *     sent direct, so a detector cannot obtain any IP through an explicit VPN bind.
+     * 19 — DNS owner guards, non-persistent DNS cache, raw-profile sanitization and
+     *     preservation of user routing rules are enforced.
      */
-    const val CONFIG_GENERATION = 14
+    const val CONFIG_GENERATION = 19
 
     private data class ConnectionConfigSettings(
         val dnsOption: DnsOption,
@@ -397,6 +414,8 @@ object VlessImporter {
             for (i in 0 until inbounds.length()) {
                 val inbound = inbounds.optJSONObject(i) ?: continue
                 if (inbound.optString("type") == "tun") {
+                    inbound.put("auto_route", true)
+                    inbound.put("strict_route", true)
                     inbound.put("address", tunAddress())
                     inbound.put("stack", effectiveTunStack)
                     val normalizedMtu = normalizeTunMtu(tunMtu)
@@ -660,6 +679,9 @@ object VlessImporter {
             },
         )
         val rules = JSONArray()
+        // TUN DNS is hijacked before route rules. Repeat the owner guard here so an excluded
+        // or unattributed app cannot use the VPN resolver merely by binding to the VPN Network.
+        dnsOwnerGuardRules().forEach(rules::put)
         // Suppressing HTTPS/SVCB answers is what actually stops HTTP/3: rejecting QUIC in
         // the route table only kills the connection *after* the browser has committed to
         // it, and Chrome learns h3 from this record (alpn="h3") before any packet is sent.
@@ -670,7 +692,7 @@ object VlessImporter {
         if (blockQuic) {
             rules.put(
                 JSONObject().apply {
-                    put("query_type", JSONArray().put("HTTPS"))
+                    put("query_type", JSONArray().put("HTTPS").put("SVCB"))
                     put("action", "predefined")
                     put("rcode", "NOERROR")
                 },
@@ -698,9 +720,9 @@ object VlessImporter {
         // costs a full round-trip through the proxy (~700ms on XHTTP, and it competes with
         // video traffic for the same transports), and page loads that touch a dozen hosts
         // paid that serially every time a short Google TTL lapsed. Only the very first
-        // lookup of a name is still synchronous. Bounded at 24h so a host that has really
+        // lookup of a name is still synchronous. Bounded at 1h so a host that has really
         // moved is re-resolved for real rather than pinned to a dead address forever.
-        put("optimistic", JSONObject().put("enabled", true).put("timeout", "24h"))
+        put("optimistic", JSONObject().put("enabled", true).put("timeout", "1h"))
     }
 
     /**
@@ -893,7 +915,7 @@ object VlessImporter {
     }
 
     /** Tag of the loopback SOCKS inbound the app's own HTTP client dials — see [AppProxy]. */
-    private const val APP_PROXY_TAG = "app-proxy"
+    internal const val APP_PROXY_TAG = "app-proxy"
 
     /**
      * Writes the configured XHTTP pool width as `xmux.max_connections` (the core's
@@ -941,7 +963,8 @@ object VlessImporter {
 
     /** Replaces whatever app-proxy inbound an older generator wrote, or adds the current one. */
     private fun applyAppProxyInbound(config: JSONObject) {
-        val inbounds = config.optJSONArray("inbounds") ?: return
+        val inbounds = config.optJSONArray("inbounds")
+            ?: JSONArray().also { config.put("inbounds", it) }
         for (index in inbounds.length() - 1 downTo 0) {
             if (inbounds.optJSONObject(index)?.optString("tag") == APP_PROXY_TAG) {
                 inbounds.remove(index)
@@ -960,6 +983,200 @@ object VlessImporter {
     private fun directRule(suffixes: List<String>): JSONObject = JSONObject()
         .put("domain_suffix", JSONArray().apply { suffixes.forEach(::put) })
         .put("outbound", "direct")
+
+    /**
+     * Per-app split tunneling only changes an app's default network; tun0 stays visible
+     * to every app, and since Linux 5.7 any app can bind a socket to it with
+     * SO_BINDTODEVICE. The platform wrapper labels unattributed flows and flows owned by
+     * packages outside the live VpnService selection with stable markers. Global mode emits
+     * no unknown-owner rule, so unattributed flows keep the normal protected final route.
+     * Split tunneling rejects unknown owners so an explicit VPN bind cannot return any IP.
+     * Raw configs always reject unknown owners because their outbound tags are arbitrary.
+     * Excluded owners are always rejected.
+     *
+     * Both owner fields are matched because libbox versions differ in which one they
+     * propagate to the core. The rules are static: the runtime policy, not a package-list
+     * snapshot in the profile, decides which marker a flow receives.
+     */
+    private fun rejectUnknownOwner(): Boolean = Vendor.isPerAppProxyAvailable() && Settings.perAppProxyEnabled
+
+    private fun splitTunnelGuardRules(
+        tunTags: Collection<String> = listOf("tun-in"),
+        rejectUnknown: Boolean = false,
+    ): List<JSONObject> {
+        if (tunTags.isEmpty()) return emptyList()
+        fun inbounds() = JSONArray().apply { tunTags.forEach(::put) }
+        fun unknownRule(field: String): JSONObject = JSONObject().apply {
+            put("inbound", inbounds())
+            put(field, JSONArray().put(UNKNOWN_OWNER_USER))
+            put("action", "reject")
+            put("no_drop", true)
+        }
+        return buildList {
+            if (rejectUnknown) {
+                add(unknownRule("user"))
+                add(unknownRule("package_name"))
+            }
+            add(
+                JSONObject()
+                    .put("inbound", inbounds())
+                    .put("user", JSONArray().put(EXCLUDED_OWNER_USER))
+                    .put("action", "reject")
+                    .put("no_drop", true),
+            )
+            add(
+                JSONObject()
+                    .put("inbound", inbounds())
+                    .put("package_name", JSONArray().put(EXCLUDED_OWNER_USER))
+                    .put("action", "reject")
+                    .put("no_drop", true),
+            )
+        }
+    }
+
+    private fun dnsOwnerGuardRules(): List<JSONObject> = buildList {
+        fun rule(field: String, marker: String): JSONObject = JSONObject()
+            .put("inbound", JSONArray().put("tun-in"))
+            .put(field, JSONArray().put(marker))
+            .put("action", "reject")
+        add(rule("user", EXCLUDED_OWNER_USER))
+        add(rule("package_name", EXCLUDED_OWNER_USER))
+        if (rejectUnknownOwner()) {
+            add(rule("user", UNKNOWN_OWNER_USER))
+            add(rule("package_name", UNKNOWN_OWNER_USER))
+        }
+    }
+
+    private fun jsonArrayContains(array: JSONArray?, value: String): Boolean {
+        if (array == null) return false
+        for (index in 0 until array.length()) {
+            if (array.optString(index) == value) return true
+        }
+        return false
+    }
+
+    private fun jsonArrayIntersects(array: JSONArray?, values: Set<String>): Boolean {
+        if (array == null) return false
+        for (index in 0 until array.length()) {
+            if (array.optString(index) in values) return true
+        }
+        return false
+    }
+
+    /** Recognises current marker rules and the package-snapshot guard shipped in alpha.1. */
+    private fun isSplitTunnelGuardRule(rule: JSONObject, tunTags: Set<String>): Boolean {
+        val users = rule.optJSONArray("user")
+        val packages = rule.optJSONArray("package_name")
+        if (jsonArrayContains(users, UNKNOWN_OWNER_USER) ||
+            jsonArrayContains(users, EXCLUDED_OWNER_USER) ||
+            jsonArrayContains(packages, UNKNOWN_OWNER_USER) ||
+            jsonArrayContains(packages, EXCLUDED_OWNER_USER)
+        ) {
+            return true
+        }
+        // alpha.1 emitted exactly {inbound, package_name, action:reject, no_drop:true}.
+        // Match that shape narrowly so a user-authored reject rule is not discarded.
+        return rule.length() == 4 &&
+            jsonArrayIntersects(rule.optJSONArray("inbound"), tunTags) &&
+            packages != null && jsonArrayContains(packages, BuildConfig.APPLICATION_ID) &&
+            rule.optString("action") == "reject" && rule.optBoolean("no_drop")
+    }
+
+    /** Removes stale guards and inserts the current static rules ahead of routing decisions. */
+    private fun insertSplitTunnelGuardRules(
+        rules: JSONArray,
+        tunTags: Collection<String>,
+        afterDnsHijack: Boolean = true,
+        rejectUnknown: Boolean = false,
+    ): JSONArray {
+        val tags = tunTags.toSet()
+        val retained = JSONArray()
+        for (index in 0 until rules.length()) {
+            val rule = rules.optJSONObject(index) ?: continue
+            if (!isSplitTunnelGuardRule(rule, tags)) retained.put(rule)
+        }
+        val guards = splitTunnelGuardRules(tags, rejectUnknown)
+        if (guards.isEmpty()) return retained
+        val dnsIndex = (0 until retained.length()).lastOrNull {
+            retained.optJSONObject(it)?.optString("action") == "hijack-dns"
+        }
+        val firstTerminalRule = (0 until retained.length()).firstOrNull {
+            val rule = retained.optJSONObject(it)
+            val action = rule?.optString("action").orEmpty()
+            !rule?.optString("outbound").isNullOrBlank() || action in setOf("route", "bypass", "resolve", "reject")
+        }
+        val insertAt = if (!afterDnsHijack) {
+            0
+        } else if (firstTerminalRule != null && (dnsIndex == null || firstTerminalRule < dnsIndex)) {
+            firstTerminalRule
+        } else {
+            dnsIndex?.plus(1) ?: firstTerminalRule ?: retained.length()
+        }
+        return JSONArray().apply {
+            for (index in 0 until retained.length()) {
+                if (index == insertAt) guards.forEach(::put)
+                put(retained.optJSONObject(index))
+            }
+            if (insertAt == retained.length()) guards.forEach(::put)
+        }
+    }
+
+    /**
+     * Adds the same in-memory guard to a raw/hand-written profile with a TUN inbound. Such
+     * profiles are intentionally never rewritten on disk; this is applied only to the config
+     * used for the current connection. Untagged TUN inbounds receive a stable tag so the
+     * route rule can address them, and unknown owners are rejected rather than trusting a
+     * raw profile's arbitrary outbound tags.
+     */
+    fun applySplitTunnelGuard(configJson: String): String? {
+        val config = runCatching { JSONObject(configJson) }.getOrNull() ?: return null
+        val inbounds = config.optJSONArray("inbounds")
+            ?: JSONArray().also { config.put("inbounds", it) }
+        val tunIndexes = mutableListOf<Int>()
+        val usedTags = mutableSetOf<String>()
+        for (index in 0 until inbounds.length()) {
+            val inbound = inbounds.optJSONObject(index) ?: continue
+            inbound.optString("tag").takeIf { it.isNotBlank() }?.let(usedTags::add)
+            if (inbound.optString("type") == "tun") tunIndexes += index
+        }
+        if (tunIndexes.isEmpty()) {
+            val before = inbounds.toString()
+            applyAppProxyInbound(config)
+            return if (inbounds.toString() == before) null else config.toString(2)
+        }
+        val tunTags = linkedSetOf<String>()
+        var changed = false
+        for (index in tunIndexes) {
+            val inbound = inbounds.optJSONObject(index) ?: continue
+            var tag = inbound.optString("tag")
+            if (tag.isBlank()) {
+                var suffix = 1
+                while ("tarn-tun-$suffix" in usedTags) suffix++
+                tag = "tarn-tun-$suffix"
+                usedTags += tag
+                inbound.put("tag", tag)
+                changed = true
+            }
+            tunTags += tag
+        }
+        val beforeInbounds = inbounds.toString()
+        val route = config.optJSONObject("route") ?: JSONObject().also { config.put("route", it) }
+        val existing = route.optJSONArray("rules") ?: JSONArray()
+        // Managed configs have a known direct outbound and keep DNS hijack ahead of the guard.
+        // A raw profile may use the tag "direct" for a proxy, so unknown owners must be rejected;
+        // its guard also has to be the first routing decision.
+        val managed = isTarnManagedConfig(config)
+        val updated = insertSplitTunnelGuardRules(
+            existing,
+            tunTags,
+            afterDnsHijack = managed,
+            rejectUnknown = rejectUnknownOwner() || (!managed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q),
+        )
+        applyAppProxyInbound(config)
+        if (!changed && updated.toString() == existing.toString() && inbounds.toString() == beforeInbounds) return null
+        route.put("rules", updated)
+        return config.toString(2)
+    }
 
     /**
      * Services that work *worse*, or not at all, when reached from a foreign address — the
@@ -1020,13 +1237,13 @@ object VlessImporter {
     )
 
     /**
-     * `store_dns` persists the DNS cache to the cache file, so the optimistic cache above
-     * survives a service restart or a server switch: reconnecting no longer re-pays a
-     * through-tunnel lookup for every host the user had already visited.
+     * DNS answers stay in memory only. Persisting them across restarts or server switches
+     * leaks browsing history into cache.db and can reuse answers from a previous resolver
+     * or route; the optimistic in-memory cache still covers repeat lookups within a session.
      */
     private fun experimentalBlock(): JSONObject = JSONObject().put(
         "cache_file",
-        JSONObject().put("enabled", true).put("store_dns", true),
+        JSONObject().put("enabled", true).put("store_dns", false),
     )
 
     private fun dnsDirectRule(option: DnsOption): JSONObject = JSONObject().apply {
@@ -1099,10 +1316,14 @@ object VlessImporter {
 
     private fun normalizeTestUrl(url: String): String = url.trim().takeIf(Settings::isValidTarnTestUrl) ?: Settings.DEFAULT_TARN_TEST_URL
 
-    private fun isQuicRejectRule(rule: JSONObject): Boolean = rule.optString("action") == "reject" && (
-        rule.optString("protocol").equals("quic", ignoreCase = true) ||
-            (rule.optInt("port") == 443 && rule.optString("network") == "udp")
-        )
+    private fun isQuicRejectRule(rule: JSONObject): Boolean = (
+        rule.length() == 3 && rule.optString("protocol").equals("quic", ignoreCase = true) &&
+            rule.optString("action") == "reject" && rule.optBoolean("no_drop")
+        ) ||
+        (
+            rule.length() == 4 && rule.optString("network") == "udp" && rule.optInt("port") == 443 &&
+                rule.optString("action") == "reject" && rule.optBoolean("no_drop")
+            )
 
     /**
      * A sniff-independent half of the same policy: QUIC always rides on UDP/443, so this
@@ -1162,7 +1383,10 @@ object VlessImporter {
         add(JSONObject().put("network", "udp").put("action", "sniff"))
     }
 
-    private fun isSniffRule(rule: JSONObject): Boolean = rule.optString("action") == "sniff"
+    private fun isSniffRule(rule: JSONObject): Boolean = rule.optString("action") == "sniff" && (
+        (rule.length() == 2 && (rule.optString("network") == "tcp" || rule.optString("network") == "udp")) ||
+            (rule.length() == 3 && rule.optString("network") == "tcp" && rule.optBoolean("override_destination"))
+        )
 
     /**
      * The one exception to sending hostnames: these are resolved on the phone and handed to the
@@ -1240,7 +1464,18 @@ object VlessImporter {
      * `domain_suffix`+`outbound` hostname rule). Generated configs are the only source of a
      * `domain_suffix` rule or a `resolve` action, so matching on either is safe.
      */
-    private fun isGeneratedDestinationRule(rule: JSONObject): Boolean = rule.optString("action") == "resolve" || rule.has("domain_suffix")
+    private fun isGeneratedDestinationRule(rule: JSONObject, generatedDirectSuffixes: Set<String>): Boolean {
+        val suffixes = rule.optJSONArray("domain_suffix")?.let { array ->
+            (0 until array.length()).map(array::optString).toSet()
+        }.orEmpty()
+        return when {
+            rule.optString("action") == "resolve" && rule.length() == 3 &&
+                rule.optString("timeout") == "3s" && suffixes == PHONE_RESOLVE_SUFFIXES.toSet() -> true
+            rule.length() == 2 && rule.optString("outbound") == "direct" &&
+                suffixes.isNotEmpty() && suffixes == generatedDirectSuffixes -> true
+            else -> false
+        }
+    }
 
     /**
      * Recognises the IPv6 reject rule an interim build could emit, so repatching drops it. The
@@ -1276,7 +1511,7 @@ object VlessImporter {
             if (isQuicRejectRule(rule) ||
                 isDnsDirectRule(rule, oldDohServer) ||
                 isIpv6RejectRule(rule) ||
-                isGeneratedDestinationRule(rule)
+                isGeneratedDestinationRule(rule, directSuffixes.toSet())
             ) {
                 continue
             }
@@ -1316,7 +1551,7 @@ object VlessImporter {
             if (it >= 0) it else retained.size
         }
 
-        return JSONArray().apply {
+        val rebuilt = JSONArray().apply {
             earlyRules.forEach(::put)
             retained.forEachIndexed { index, rule ->
                 if (index == insertAt) generated.forEach(::put)
@@ -1324,6 +1559,11 @@ object VlessImporter {
             }
             if (insertAt == retained.size) generated.forEach(::put)
         }
+        return insertSplitTunnelGuardRules(
+            rebuilt,
+            listOf("tun-in"),
+            rejectUnknown = rejectUnknownOwner(),
+        )
     }
 
     // A private ULA range — not routable, just needs to be distinct from the IPv4 side.
@@ -1579,6 +1819,11 @@ object VlessImporter {
                             // still work.
                             sniffRules(settings.sendHostname && !hasWireguard).forEach(::put)
                             put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
+                            // Split-tunnel guard, after DNS hijack so plain DNS keeps
+                            // resolving for everyone, and before anything that routes to
+                            // the proxy: a package outside the tunnel that forced its
+                            // packets into the TUN must never reach the proxy outbound.
+                            splitTunnelGuardRules(rejectUnknown = rejectUnknownOwner()).forEach(::put)
                             // Reject QUIC so browsers fall back to TCP: every UDP flow is wrapped
                             // in XUDP and costs a separate stream on the proxy, and QUIC-heavy
                             // sites open them by the dozen. See shouldBlockQuic() for why this no

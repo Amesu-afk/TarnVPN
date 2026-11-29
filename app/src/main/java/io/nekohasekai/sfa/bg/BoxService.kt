@@ -40,10 +40,13 @@ import io.nekohasekai.sfa.database.Profile
 import io.nekohasekai.sfa.database.ProfileManager
 import io.nekohasekai.sfa.database.Settings
 import io.nekohasekai.sfa.ktx.hasPermission
+import io.nekohasekai.sfa.utils.AppProxy
+import io.nekohasekai.sfa.utils.ClientConfigSanitizer
 import io.nekohasekai.sfa.utils.RuDirectDomainUpdater
 import io.nekohasekai.sfa.utils.VlessImporter
 import io.nekohasekai.sfa.vendor.Vendor
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
@@ -52,6 +55,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -60,6 +64,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 class BoxService(private val service: Service, private val platformInterface: PlatformInterface) : CommandServerHandler {
     companion object {
@@ -84,12 +91,33 @@ class BoxService(private val service: Service, private val platformInterface: Pl
          */
         private const val BROWSER_MIGRATION_VERSION = 2
 
-        fun start() {
+        private val tunnelStatusLock = Any()
+        private var tunnelStatusOwner: Any? = null
+
+        // Network monitor and olcRTC are process-global even though each Android Service
+        // instance owns a BoxService. Serialize their start/stop across service replacement,
+        // and let only the latest started instance tear them down.
+        private val runtimeResourcesMutex = Mutex()
+
+        @Volatile
+        private var runtimeResourcesOwner: Any? = null
+
+        @OptIn(DelicateCoroutinesApi::class)
+        fun start(onStarted: (() -> Unit)? = null, onFailed: (() -> Unit)? = null): Job = GlobalScope.launch(Dispatchers.Main) {
+            if (!VpnNetworkBarrier.awaitNoVpn()) {
+                onFailed?.invoke()
+                return@launch
+            }
+            ensureActive()
+            startNow()
+            ensureActive()
+            onStarted?.invoke()
+        }
+
+        private suspend fun startNow() {
             val intent =
-                runBlocking {
-                    withContext(Dispatchers.IO) {
-                        Intent(Application.application, Settings.serviceClass())
-                    }
+                withContext(Dispatchers.IO) {
+                    Intent(Application.application, Settings.serviceClass())
                 }
             ContextCompat.startForegroundService(Application.application, intent)
         }
@@ -113,21 +141,41 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             private set
     }
 
-    var fileDescriptor: ParcelFileDescriptor? = null
+    private val tunDescriptors = TunDescriptorStore()
 
     private val status = MutableLiveData(Status.Stopped)
     private val binder = ServiceBinder(status)
     private val notification = ServiceNotification(status, service)
     private val olcRtcRuntime = OlcRtcRuntimeController(service)
-    private lateinit var commandServer: CommandServer
+
+    @Volatile
+    private var commandServer: CommandServer? = null
+    private val commandServerLifecycleLock = Any()
     private val serviceReloadMutex = Mutex()
+
+    // Gomobile wrappers may share value equality; only the exact Java instance owns this close.
+    private val closedServers = Collections.newSetFromMap(IdentityHashMap<CommandServer, Boolean>())
 
     // Watchdog coordination: every status change is published to the companion mirror so a
     // WorkManager task in this or a fresh process can distinguish "tunnel up" from "process
     // died". The observer must be attached on the main thread — BoxService is constructed
     // inside Service.onCreate — and is detached in onDestroy so a replaced instance cannot
     // keep publishing through a reference the system dropped.
-    private val tunnelStatusObserver = Observer<Status> { tunnelStatus = it }
+    private val tunnelStatusOwnerToken = Any()
+    private val tunnelStatusObserver =
+        Observer<Status> {
+            synchronized(tunnelStatusLock) {
+                tunnelStatusOwner = tunnelStatusOwnerToken
+                tunnelStatus = it
+            }
+        }
+
+    private fun clearTunnelStatus(): Unit = synchronized(tunnelStatusLock) {
+        if (tunnelStatusOwner === tunnelStatusOwnerToken) {
+            tunnelStatusOwner = null
+            tunnelStatus = null
+        }
+    }
 
     init {
         status.observeForever(tunnelStatusObserver)
@@ -143,6 +191,76 @@ class BoxService(private val service: Service, private val platformInterface: Pl
 
     @Volatile
     private var shuttingDown = false
+
+    @Volatile
+    private var cleanupJob: Job? = null
+    private var pendingStartIntent: Intent? = null
+    private var pendingStartToken = 0L
+    private var startRequestToken = 0L
+
+    private val lifecycleGeneration = AtomicLong(0L)
+    private val lifecycleLock = Any()
+
+    private fun isCurrentGeneration(generation: Long): Boolean = lifecycleGeneration.get() == generation && !destroyed && !shuttingDown
+
+    private fun queueStart(intent: Intent): Int = synchronized(lifecycleLock) {
+        pendingStartIntent = intent
+        pendingStartToken = ++startRequestToken
+        Service.START_STICKY
+    }
+
+    private fun cancelPendingStart() {
+        synchronized(lifecycleLock) {
+            pendingStartIntent = null
+            startRequestToken++
+        }
+    }
+
+    private fun claimShutdown(generation: Long): Long? = synchronized(lifecycleLock) {
+        if (!isCurrentGeneration(generation)) return@synchronized null
+        lifecycleGeneration.incrementAndGet().also { shuttingDown = true }
+    }
+
+    private fun closeServer(server: CommandServer) {
+        val serverId = System.identityHashCode(server)
+        val firstClose = synchronized(closedServers) { closedServers.add(server) }
+        Log.i(TAG, "closeServer server=$serverId firstClose=$firstClose generation=${lifecycleGeneration.get()}")
+        if (!firstClose) return
+        synchronized(commandServerLifecycleLock) {
+            closeService(server)
+            runCatching { server.close() }
+        }
+        synchronized(lifecycleLock) {
+            if (commandServer === server) commandServer = null
+        }
+        Log.i(TAG, "closeServer completed server=$serverId generation=${lifecycleGeneration.get()}")
+    }
+
+    private fun releaseStaleServer(server: CommandServer) {
+        closeServer(server)
+        closeFileDescriptor()
+    }
+
+    fun setFileDescriptor(pfd: ParcelFileDescriptor): Int = synchronized(lifecycleLock) {
+        Log.i(TAG, "setFileDescriptor fd=${pfd.fd} generation=${lifecycleGeneration.get()} shuttingDown=$shuttingDown destroyed=$destroyed")
+        if (destroyed || shuttingDown) {
+            runCatching { pfd.close() }
+            error("android: stale tun file descriptor")
+        }
+        tunDescriptors.install(pfd)
+    }
+
+    private fun closeTunAnchor() {
+        val descriptor = synchronized(lifecycleLock) { tunDescriptors.anchor }
+        Log.i(TAG, "closeTunAnchor descriptor=${descriptor?.let { System.identityHashCode(it) }} generation=${lifecycleGeneration.get()} shuttingDown=$shuttingDown destroyed=$destroyed")
+        synchronized(lifecycleLock) { tunDescriptors.closeAnchor() }
+    }
+
+    private fun closeFileDescriptor() {
+        val descriptor = synchronized(lifecycleLock) { tunDescriptors.handoff }
+        Log.i(TAG, "closeFileDescriptor descriptor=${descriptor?.let { System.identityHashCode(it) }} generation=${lifecycleGeneration.get()} shuttingDown=$shuttingDown destroyed=$destroyed")
+        synchronized(lifecycleLock) { tunDescriptors.close() }
+    }
 
     // Reset on every start: a bound client (the activity binds with BIND_AUTO_CREATE) keeps
     // the Service object alive across stopSelf(), so the same BoxService instance serves the
@@ -179,10 +297,31 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             }
         }
 
-    private fun startCommandServer() {
-        val commandServer = CommandServer(this, platformInterface)
-        commandServer.start()
-        this.commandServer = commandServer
+    private fun startCommandServer(generation: Long): CommandServer? = synchronized(commandServerLifecycleLock) {
+        if (!isCurrentGeneration(generation)) return@synchronized null
+        val server = CommandServer(this, platformInterface)
+        try {
+            server.start()
+        } catch (e: Exception) {
+            runCatching { server.close() }
+            throw e
+        }
+        val published = synchronized(lifecycleLock) {
+            if (isCurrentGeneration(generation)) {
+                commandServer = server
+                true
+            } else {
+                false
+            }
+        }
+        if (published) {
+            Log.i(TAG, "startCommandServer published server=${System.identityHashCode(server)} generation=$generation")
+            server
+        } else {
+            runCatching { closeService(server) }
+            runCatching { server.close() }
+            null
+        }
     }
 
     private var lastProfileName = ""
@@ -265,6 +404,41 @@ class BoxService(private val service: Service, private val platformInterface: Pl
     }
 
     /**
+     * Publishes one exact per-app selection to both Android and the core owner classifier.
+     * The config guard is static, so using the same snapshot here prevents browser migration
+     * or a settings change from producing different allow/exclude decisions in the two layers.
+     */
+    private fun configurePerAppSelection(options: OverrideOptions): SplitTunnelPolicy.State {
+        val ownPackage = Application.application.packageName
+        if (!Vendor.isPerAppProxyAvailable() || !Settings.perAppProxyEnabled) {
+            val excluded = setOf(ownPackage)
+            options.excludePackage = PlatformInterfaceWrapper.StringArray(excluded.iterator())
+            return SplitTunnelPolicy.State(allowedPackages = null, excludedPackages = excluded)
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            error("Split tunneling requires Android 10 or newer")
+        }
+        ensureBrowserInPerAppInclude()
+        val mode = Settings.getEffectivePerAppProxyMode()
+        val appList = Settings.getEffectivePerAppProxyList()
+        if (mode == Settings.PER_APP_PROXY_INCLUDE) {
+            val selectedApps = appList - ownPackage
+            if (selectedApps.isEmpty()) {
+                // An empty include list means "all apps" to VpnService, which would pull the
+                // VPN app itself back in. Fall back to global mode with only the app excluded.
+                val excluded = setOf(ownPackage)
+                options.excludePackage = PlatformInterfaceWrapper.StringArray(excluded.iterator())
+                return SplitTunnelPolicy.State(allowedPackages = null, excludedPackages = excluded)
+            }
+            options.includePackage = PlatformInterfaceWrapper.StringArray(selectedApps.iterator())
+            return SplitTunnelPolicy.State(allowedPackages = selectedApps, excludedPackages = emptySet())
+        }
+        val excluded = appList + ownPackage
+        options.excludePackage = PlatformInterfaceWrapper.StringArray(excluded.iterator())
+        return SplitTunnelPolicy.State(allowedPackages = null, excludedPackages = excluded)
+    }
+
+    /**
      * The config to actually run for [profile]. A Tarn profile keeps the share link it was
      * imported from in a `.vless` sidecar next to the config, so the config is regenerated
      * with the current generator at every connect; policies that only exist in newly written
@@ -278,35 +452,63 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             File(file.parentFile, file.nameWithoutExtension + ".vless")
                 .takeIf { it.isFile }?.readText()?.trim()
         }.getOrNull()
-        val fallback = VlessImporter.applyCurrentSettings(stored)
-            ?: VlessImporter.applyTunStack(stored)
-            ?: stored
+        val managed = VlessImporter.isManagedConfig(stored)
+        val prepared = if (managed) stored else ClientConfigSanitizer.sanitize(stored)
+        var fallback = VlessImporter.applyCurrentSettings(prepared) ?: prepared
+        fallback = VlessImporter.applyTunStack(fallback) ?: fallback
+        fallback = VlessImporter.applySplitTunnelGuard(fallback) ?: fallback
+        fallback = ClientConfigSanitizer.sanitize(fallback)
         if (!source.isNullOrEmpty()) {
             VlessImporter.rebuildConfig(source)?.let { generated ->
-                return validatedConfig(generated, fallback, "regenerated")
+                val safeGenerated = ClientConfigSanitizer.sanitize(generated)
+                val guarded = VlessImporter.applySplitTunnelGuard(safeGenerated) ?: safeGenerated
+                return validatedConfig(guarded, fallback, "regenerated")
             }
         }
         if (fallback != stored) {
-            return validatedConfig(fallback, stored, "patched")
+            return validatedConfig(fallback, fallback, "patched")
         }
         return stored
     }
 
     /**
      * An in-memory rewrite is not protected by the import path's checkConfig, and a
-     * sidecar can outlive the core that knows its fields. Never replace a loadable
-     * stored file with JSON the bundled core rejects.
+     * sidecar can outlive the core that knows its fields. A candidate may fall back to the
+     * already-guarded shape, but never to an unguarded stored config: the split-tunnel guard
+     * is a security invariant and a rejected guard must stop the start instead of leaking.
      */
-    private fun validatedConfig(candidate: String, fallback: String, kind: String): String = try {
-        Libbox.checkConfig(candidate)
-        candidate
-    } catch (e: Exception) {
-        Log.w("BoxService", "$kind config rejected by bundled core, using stored shape", e)
-        fallback
+    private fun validatedConfig(candidate: String, fallback: String, kind: String): String {
+        try {
+            Libbox.checkConfig(candidate)
+            return candidate
+        } catch (e: Exception) {
+            Log.w("BoxService", "$kind config rejected by bundled core, trying guarded fallback", e)
+        }
+        return try {
+            Libbox.checkConfig(fallback)
+            fallback
+        } catch (e: Exception) {
+            throw IllegalStateException("$kind config and guarded fallback were rejected", e)
+        }
     }
 
-    private suspend fun startService() {
-        shuttingDown = false
+    private suspend fun startService(generation: Long, server: CommandServer) {
+        if (!isCurrentGeneration(generation)) {
+            releaseStaleServer(server)
+            return
+        }
+        AppProxy.beginReload()
+        try {
+            AppProxy.rotate()
+        } catch (e: Exception) {
+            stopAndAlert(generation, server, Alert.CreateService, e.message)
+            return
+        }
+        if (!isCurrentGeneration(generation)) {
+            releaseStaleServer(server)
+            AppProxy.endReload()
+            return
+        }
         try {
             withContext(Dispatchers.Main) {
                 notification.show(lastProfileName, R.string.status_starting)
@@ -314,21 +516,24 @@ class BoxService(private val service: Service, private val platformInterface: Pl
 
             val selectedProfileId = Settings.selectedProfile
             if (selectedProfileId == -1L) {
-                stopAndAlert(Alert.EmptyConfiguration)
+                stopAndAlert(generation, server, Alert.EmptyConfiguration)
                 return
             }
 
             val profile = ProfileManager.get(selectedProfileId)
             if (profile == null) {
-                stopAndAlert(Alert.EmptyConfiguration)
+                stopAndAlert(generation, server, Alert.EmptyConfiguration)
                 return
             }
 
             var content = File(profile.typed.path).readText()
             if (content.isBlank()) {
-                stopAndAlert(Alert.EmptyConfiguration)
+                stopAndAlert(generation, server, Alert.EmptyConfiguration)
                 return
             }
+
+            val options = OverrideOptions().apply { autoRedirect = Settings.autoRedirect }
+            val selection = configurePerAppSelection(options)
 
             // Profiles are stored as the generator output from the time they were imported.
             // Revalidate the maintained direct list before the tunnel exists, then regenerate
@@ -355,62 +560,38 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                 notification.show(lastProfileName, R.string.status_starting)
             }
 
-            DefaultNetworkMonitor.start()
-
+            var resourcesStarted = false
             try {
-                val olcRtcEndpoint = olcRtcRuntime.startForProfile(File(profile.typed.path))
-                commandServer.startOrReloadService(
-                    OlcRtcRuntimeController.applyLocalEndpoint(content, olcRtcEndpoint),
-                    OverrideOptions().apply {
-                        autoRedirect = Settings.autoRedirect
-                        if (Vendor.isPerAppProxyAvailable() && Settings.perAppProxyEnabled) {
-                            ensureBrowserInPerAppInclude()
-                            val appList = Settings.getEffectivePerAppProxyList()
-                            if (Settings.getEffectivePerAppProxyMode() == Settings.PER_APP_PROXY_INCLUDE) {
-                                // The VPN app itself must stay outside its own tunnel: its
-                                // proxy transport (Cloudflare/WS/WireGuard) and its background
-                                // probes otherwise get routed back into the TUN, which stalls
-                                // large streams after the first few KB. User-selected apps
-                                // remain inside.
-                                // Do not mix addAllowedApplication with
-                                // addDisallowedApplication here: Android rejects that
-                                // ("addAllowedApplication already called"). Leaving the
-                                // VPN app out of the allowed list is enough — its own
-                                // traffic is then not captured by the tunnel.
-                                val selectedApps = appList - Application.application.packageName
-                                if (selectedApps.isEmpty()) {
-                                    // An empty include list means "all apps" to
-                                    // VpnService, which would pull the VPN app itself
-                                    // back in. Fall back to global mode with only the
-                                    // VPN app excluded.
-                                    excludePackage = PlatformInterfaceWrapper.StringArray(
-                                        setOf(Application.application.packageName).iterator(),
-                                    )
-                                } else {
-                                    includePackage =
-                                        PlatformInterfaceWrapper.StringArray(selectedApps.iterator())
-                                }
-                            } else {
-                                excludePackage =
-                                    PlatformInterfaceWrapper.StringArray(
-                                        (appList + Application.application.packageName).iterator(),
-                                    )
-                            }
-                        } else {
-                            // Global mode captures every app; keep the VPN app itself
-                            // outside so its transport/probes never loop back into it.
-                            excludePackage = PlatformInterfaceWrapper.StringArray(
-                                setOf(Application.application.packageName).iterator(),
-                            )
-                        }
-                    },
-                )
+                runtimeResourcesMutex.withLock {
+                    if (!isCurrentGeneration(generation) || runtimeResourcesOwner !== platformInterface) {
+                        releaseStaleServer(server)
+                        AppProxy.endReload()
+                        return@withLock
+                    }
+                    DefaultNetworkMonitor.start(platformInterface)
+                    val olcRtcEndpoint = olcRtcRuntime.startForProfile(File(profile.typed.path))
+                    SplitTunnelPolicy.updateTransitional(selection)
+                    server.startOrReloadService(
+                        OlcRtcRuntimeController.applyLocalEndpoint(content, olcRtcEndpoint),
+                        options,
+                    )
+                    if (!isCurrentGeneration(generation) || runtimeResourcesOwner !== platformInterface) {
+                        releaseStaleServer(server)
+                        AppProxy.endReload()
+                        return@withLock
+                    }
+                    SplitTunnelPolicy.update(selection)
+                    AppProxy.markReady()
+                    AppProxy.endReload()
+                    resourcesStarted = true
+                }
             } catch (e: Exception) {
-                stopAndAlert(Alert.CreateService, e.message)
+                stopAndAlert(generation, server, Alert.CreateService, e.message)
                 return
             }
+            if (!resourcesStarted) return
 
-            if (commandServer.needWIFIState()) {
+            if (server.needWIFIState()) {
                 val wifiPermission =
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                         android.Manifest.permission.ACCESS_FINE_LOCATION
@@ -418,20 +599,29 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                         android.Manifest.permission.ACCESS_BACKGROUND_LOCATION
                     }
                 if (!service.hasPermission(wifiPermission)) {
-                    stopAndAlert(Alert.RequestLocationPermission)
+                    stopAndAlert(generation, server, Alert.RequestLocationPermission)
                     return
                 }
             }
 
-            status.postValue(Status.Started)
+            val started = withContext(Dispatchers.Main) {
+                if (!isCurrentGeneration(generation)) {
+                    false
+                } else {
+                    status.value = Status.Started
+                    notification.show(lastProfileName, R.string.status_started)
+                    true
+                }
+            }
+            if (!started) {
+                releaseStaleServer(server)
+                return
+            }
             syncNetworkRecovery()
             syncOlcRtcWatchdog()
-            withContext(Dispatchers.Main) {
-                notification.show(lastProfileName, R.string.status_started)
-            }
             notification.start()
         } catch (e: Exception) {
-            stopAndAlert(Alert.StartService, e.message)
+            stopAndAlert(generation, server, Alert.StartService, e.message)
             return
         }
     }
@@ -463,70 +653,86 @@ class BoxService(private val service: Service, private val platformInterface: Pl
     }
 
     private suspend fun serviceReloadLocked() {
-        if (destroyed || shuttingDown || status.value != Status.Started) return
+        if (destroyed || shuttingDown || status.value != Status.Started || runtimeResourcesOwner !== platformInterface) return
+        val generation = lifecycleGeneration.get()
+        val server = commandServer ?: return
+        AppProxy.beginReload()
+        try {
+            AppProxy.rotate()
+        } catch (e: Exception) {
+            stopAndAlert(generation, server, Alert.CreateService, e.message)
+            return
+        }
+        if (!isCurrentGeneration(generation)) {
+            releaseStaleServer(server)
+            return
+        }
         val selectedProfileId = Settings.selectedProfile
         if (selectedProfileId == -1L) {
-            stopAndAlert(Alert.EmptyConfiguration)
+            stopAndAlert(generation, server, Alert.EmptyConfiguration)
             return
         }
 
         val profile = ProfileManager.get(selectedProfileId)
         if (profile == null) {
-            stopAndAlert(Alert.EmptyConfiguration)
+            stopAndAlert(generation, server, Alert.EmptyConfiguration)
             return
         }
 
         var content = try {
             File(profile.typed.path).readText()
         } catch (e: java.io.IOException) {
-            stopAndAlert(Alert.CreateService, e.message)
+            stopAndAlert(generation, server, Alert.CreateService, e.message)
             return
         }
         if (content.isBlank()) {
-            stopAndAlert(Alert.EmptyConfiguration)
+            stopAndAlert(generation, server, Alert.EmptyConfiguration)
+            return
+        }
+        val options = OverrideOptions().apply { autoRedirect = Settings.autoRedirect }
+        val selection = try {
+            configurePerAppSelection(options)
+        } catch (e: Exception) {
+            stopAndAlert(generation, server, Alert.CreateService, e.message)
             return
         }
         // A recovery reload must retain the cached list that was applied at connection time.
-        content = currentProfileContent(profile, content)
-        lastProfileName = profile.name
         try {
-            val olcRtcEndpoint = olcRtcRuntime.startForProfile(File(profile.typed.path))
-            commandServer.startOrReloadService(
-                OlcRtcRuntimeController.applyLocalEndpoint(content, olcRtcEndpoint),
-                OverrideOptions().apply {
-                    autoRedirect = Settings.autoRedirect
-                    if (Vendor.isPerAppProxyAvailable() && Settings.perAppProxyEnabled) {
-                        ensureBrowserInPerAppInclude()
-                        val appList = Settings.getEffectivePerAppProxyList()
-                        if (Settings.getEffectivePerAppProxyMode() == Settings.PER_APP_PROXY_INCLUDE) {
-                            // Only the selected apps are allowed; the VPN app stays out
-                            // of the allowed list, so its own traffic bypasses the TUN.
-                            val selectedApps = appList - Application.application.packageName
-                            if (selectedApps.isEmpty()) {
-                                excludePackage = PlatformInterfaceWrapper.StringArray(
-                                    setOf(Application.application.packageName).iterator(),
-                                )
-                            } else {
-                                includePackage = PlatformInterfaceWrapper.StringArray(selectedApps.iterator())
-                            }
-                        } else {
-                            excludePackage = PlatformInterfaceWrapper.StringArray(
-                                (appList + Application.application.packageName).iterator(),
-                            )
-                        }
-                    } else {
-                        excludePackage = PlatformInterfaceWrapper.StringArray(
-                            setOf(Application.application.packageName).iterator(),
-                        )
-                    }
-                },
-            )
+            content = currentProfileContent(profile, content)
         } catch (e: Exception) {
-            stopAndAlert(Alert.CreateService, e.message)
+            stopAndAlert(generation, server, Alert.CreateService, e.message)
             return
         }
+        lastProfileName = profile.name
+        var resourcesReloaded = false
+        try {
+            runtimeResourcesMutex.withLock {
+                if (!isCurrentGeneration(generation) || runtimeResourcesOwner !== platformInterface) {
+                    releaseStaleServer(server)
+                    return@withLock
+                }
+                val olcRtcEndpoint = olcRtcRuntime.startForProfile(File(profile.typed.path))
+                SplitTunnelPolicy.updateTransitional(selection)
+                server.startOrReloadService(
+                    OlcRtcRuntimeController.applyLocalEndpoint(content, olcRtcEndpoint),
+                    options,
+                )
+                if (!isCurrentGeneration(generation) || runtimeResourcesOwner !== platformInterface) {
+                    releaseStaleServer(server)
+                    return@withLock
+                }
+                SplitTunnelPolicy.update(selection)
+                AppProxy.markReady()
+                AppProxy.endReload()
+                resourcesReloaded = true
+            }
+        } catch (e: Exception) {
+            stopAndAlert(generation, server, Alert.CreateService, e.message)
+            return
+        }
+        if (!resourcesReloaded) return
 
-        if (commandServer.needWIFIState()) {
+        if (server.needWIFIState()) {
             val wifiPermission =
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                     android.Manifest.permission.ACCESS_FINE_LOCATION
@@ -534,7 +740,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                     android.Manifest.permission.ACCESS_BACKGROUND_LOCATION
                 }
             if (!service.hasPermission(wifiPermission)) {
-                stopAndAlert(Alert.RequestLocationPermission)
+                stopAndAlert(generation, server, Alert.RequestLocationPermission)
                 return
             }
         }
@@ -602,8 +808,12 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         val deepIdle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && power.isDeviceIdleMode
         val lightIdle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && power.isDeviceLightIdleMode
         val needsRecovery = wakeRecoveryPolicy.update(power.isInteractive, deepIdle, lightIdle, SystemClock.elapsedRealtime())
-        if (!::commandServer.isInitialized || destroyed || shuttingDown || status.value != Status.Started) return
-        if (deepIdle) commandServer.pause() else commandServer.wake()
+        synchronized(commandServerLifecycleLock) {
+            val current = commandServer ?: return
+            if (destroyed || shuttingDown || status.value != Status.Started) return
+            runCatching { if (deepIdle) current.pause() else current.wake() }
+                .onFailure { Log.w(TAG, "idle mode update failed", it) }
+        }
         if (needsRecovery && Settings.tarnNetworkRecovery) {
             // Closing stale sockets needs no radio reassociation delay. Applications
             // can immediately establish fresh streams when the screen becomes active.
@@ -612,21 +822,28 @@ class BoxService(private val service: Service, private val platformInterface: Pl
     }
 
     private suspend fun recoverNetwork(reason: String): Boolean = serviceReloadMutex.withLock {
+        val server = commandServer ?: return@withLock false
         if (
             destroyed || shuttingDown || !Settings.tarnNetworkRecovery ||
-            status.value != Status.Started || !::commandServer.isInitialized
+            status.value != Status.Started || runtimeResourcesOwner !== platformInterface
         ) {
             return@withLock false
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Application.powerManager.isDeviceIdleMode) return@withLock false
         val startedAt = SystemClock.elapsedRealtime()
         try {
-            // An exited external carrier needs reconstruction; ordinary transports
-            // and DNS can recover through the existing native network-reset path.
-            if (olcRtcRuntime.needsRestart()) {
-                olcRtcRuntime.restartIfDead()
+            var recovered = false
+            runtimeResourcesMutex.withLock {
+                if (destroyed || shuttingDown || runtimeResourcesOwner !== platformInterface) return@withLock
+                // An exited external carrier needs reconstruction; ordinary transports
+                // and DNS can recover through the existing native network-reset path.
+                if (olcRtcRuntime.needsRestart()) {
+                    olcRtcRuntime.restartIfDead()
+                }
+                server.resetNetwork()
+                recovered = true
             }
-            commandServer.resetNetwork()
+            if (!recovered) return@withLock false
             Log.i(TAG, "network recovery cause=$reason elapsed=${SystemClock.elapsedRealtime() - startedAt}ms")
             true
         } catch (e: Exception) {
@@ -662,7 +879,11 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                 // both start or stop the same process-wide runtime.
                 val result = runCatching {
                     serviceReloadMutex.withLock {
-                        if (!shuttingDown) olcRtcRuntime.restartIfDead()
+                        runtimeResourcesMutex.withLock {
+                            if (!shuttingDown && runtimeResourcesOwner === platformInterface) {
+                                olcRtcRuntime.restartIfDead()
+                            }
+                        }
                     }
                 }
                 result.exceptionOrNull()?.let {
@@ -676,20 +897,53 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         }
     }
 
-    private fun stopOlcRtc(failureMessage: String) {
+    private fun stopOlcRtcWatchdog() {
         olcRtcWatchdogJob?.cancel()
         olcRtcWatchdogJob = null
+    }
+
+    private fun stopOlcRtc(failureMessage: String) {
+        stopOlcRtcWatchdog()
         runCatching { olcRtcRuntime.stop() }
             .onFailure { Log.w(TAG, failureMessage, it) }
     }
 
+    internal suspend fun closeRuntimeResources(server: CommandServer?, olcRtcFailureMessage: String) {
+        runtimeResourcesMutex.withLock {
+            try {
+                server?.let(::closeServer)
+            } finally {
+                try {
+                    closeFileDescriptor()
+                    stopNetworkRecovery()
+                } finally {
+                    runCatching { DefaultNetworkMonitor.stop(platformInterface) }
+                        .onFailure { Log.w(TAG, "default network monitor stop failed", it) }
+                    stopOlcRtcWatchdog()
+                    if (runtimeResourcesOwner === platformInterface || runtimeResourcesOwner == null) {
+                        stopOlcRtc(olcRtcFailureMessage)
+                        if (runtimeResourcesOwner === platformInterface) runtimeResourcesOwner = null
+                    }
+                }
+            }
+        }
+    }
+
     @OptIn(DelicateCoroutinesApi::class)
     private fun stopService() {
+        // A stop always wins over a start queued behind cleanup, even when the UI already
+        // reports Stopped and only the asynchronous teardown is still running.
+        cancelPendingStart()
         // Anything but Stopped, on purpose. This used to insist on Started, which made every
         // other state a trap: a start wedged inside libbox left the status at Starting with
         // the tunnel up, and then no stop request — button, notification, revoke — did
         // anything at all, because they all end up here.
+        Log.i(TAG, "stopService status=${status.value} generation=${lifecycleGeneration.get()} stopRequested=$stopRequested server=${commandServer?.let { System.identityHashCode(it) }} descriptor=${tunDescriptors.handoff?.let { System.identityHashCode(it) }}")
         if (status.value == Status.Stopped) return
+        val stopGeneration = synchronized(lifecycleLock) {
+            lifecycleGeneration.incrementAndGet().also { shuttingDown = true }
+        }
+        AppProxy.markNotReady()
         if (stopRequested) {
             // Asked again while the first stop is still unwinding. The user is telling us the
             // orderly path is not getting there; take the terminal state now rather than
@@ -699,7 +953,6 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             return
         }
         stopRequested = true
-        shuttingDown = true
         status.value = Status.Stopping
         // The receiver stays registered until terminate(): unregistering it here left a
         // second SERVICE_CLOSE with nowhere to go, so a stop that got stuck could not even
@@ -713,18 +966,10 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             // handover, so that window is not rare.
             val graceful = GlobalScope.launch(Dispatchers.IO) {
                 serviceReloadMutex.withLock {
-                    val pfd = fileDescriptor
-                    if (pfd != null) {
-                        pfd.close()
-                        fileDescriptor = null
-                    }
-                    stopNetworkRecovery()
-                    DefaultNetworkMonitor.stop()
-                    closeService()
-                    stopOlcRtc("olcRTC stop failed")
-                    if (::commandServer.isInitialized) {
-                        commandServer.close()
-                    }
+                    if (stopGeneration != lifecycleGeneration.get() || destroyed) return@withLock
+                    val server = synchronized(lifecycleLock) { commandServer.also { commandServer = null } }
+                    Log.i(TAG, "graceful stop acquired generation=$stopGeneration server=${server?.let { System.identityHashCode(it) }} descriptor=${tunDescriptors.handoff?.let { System.identityHashCode(it) }}")
+                    closeRuntimeResources(server, "olcRTC stop failed")
                 }
             }
             // join() is what makes the bound real. Wrapping the cleanup itself in
@@ -737,7 +982,9 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             // Reached on both paths on purpose: whatever happened to the cleanup, the service
             // must end up in a terminal state the UI can act on.
             withContext(Dispatchers.Main) {
-                terminate()
+                if (stopGeneration == lifecycleGeneration.get() && !destroyed) {
+                    terminate()
+                }
             }
         }
     }
@@ -749,49 +996,76 @@ class BoxService(private val service: Service, private val platformInterface: Pl
      */
     @OptIn(DelicateCoroutinesApi::class)
     private fun terminate() {
-        runCatching { fileDescriptor?.close() }
-        fileDescriptor = null
+        if (status.value == Status.Stopped) return
+        val (terminationGeneration, server) = synchronized(lifecycleLock) {
+            val currentServer = commandServer
+            shuttingDown = true
+            Settings.startedByUser = false
+            commandServer = null
+            lifecycleGeneration.incrementAndGet() to currentServer
+        }
+        Log.i(TAG, "terminate generation=$terminationGeneration server=${server?.let { System.identityHashCode(it) }} descriptor=${tunDescriptors.handoff?.let { System.identityHashCode(it) }}")
+        AppProxy.markNotReady()
+        AppProxy.endReload()
+        closeTunAnchor()
         if (receiverRegistered) {
             service.unregisterReceiver(receiver)
             receiverRegistered = false
         }
+        val cleanup =
+            GlobalScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                serviceReloadMutex.withLock {
+                    closeRuntimeResources(server, "forced olcRTC stop failed")
+                }
+            }
+        synchronized(lifecycleLock) { cleanupJob = cleanup }
+        cleanup.invokeOnCompletion {
+            GlobalScope.launch(Dispatchers.Main) {
+                val pending = synchronized(lifecycleLock) {
+                    if (cleanupJob === cleanup) cleanupJob = null
+                    val token = pendingStartToken
+                    val intent = pendingStartIntent
+                    pendingStartIntent = null
+                    if (token == startRequestToken) intent else null
+                }
+                if (pending != null && status.value == Status.Stopped && !destroyed) {
+                    onStartCommand(pending)
+                }
+            }
+        }
         status.value = Status.Stopped
         service.stopSelf()
-        recoveryScope.launch {
-            stopOlcRtc("forced olcRTC stop failed")
-        }
-        // Synchronous, not the old fire-and-forget write: the watchdog task acts on
-        // startedByUser AND a null tunnelStatus (cleared later, in onDestroy). If the
-        // clear lagged past onDestroy, a periodic run landing in that window could
-        // resurrect a tunnel the user just turned off. stopAndAlert clears the same
-        // flag synchronously on its own paths.
-        runCatching { Settings.startedByUser = false }
+        cleanup.start()
     }
 
-    private fun closeService() {
+    private fun closeService(server: CommandServer) {
         runCatching {
-            commandServer.closeService()
+            server.closeService()
         }.onFailure {
-            commandServer.setError("android: close service: ${it.message}")
+            Log.w(TAG, "native closeService failed server=${System.identityHashCode(server)}", it)
+            server.setError("android: close service: ${it.message}")
         }
     }
 
-    private suspend fun stopAndAlert(type: Alert, message: String? = null) {
-        shuttingDown = true
+    private suspend fun stopAndAlert(
+        generation: Long,
+        server: CommandServer?,
+        type: Alert,
+        message: String? = null,
+    ) {
+        val shutdownGeneration = claimShutdown(generation)
+        if (shutdownGeneration == null) {
+            if (server != null) releaseStaleServer(server)
+            return
+        }
+        cancelPendingStart()
+        AppProxy.markNotReady()
+        AppProxy.endReload()
         Settings.startedByUser = false
-        val pfd = fileDescriptor
-        if (pfd != null) {
-            pfd.close()
-            fileDescriptor = null
-        }
-        stopNetworkRecovery()
-        DefaultNetworkMonitor.stop()
-        stopOlcRtc("olcRTC stop after start failure failed")
-        if (::commandServer.isInitialized) {
-            closeService()
-            commandServer.close()
-        }
+        closeRuntimeResources(server, "olcRTC stop after start failure failed")
+        if (shutdownGeneration != lifecycleGeneration.get() || destroyed) return
         withContext(Dispatchers.Main) {
+            if (shutdownGeneration != lifecycleGeneration.get() || destroyed) return@withContext
             if (receiverRegistered) {
                 service.unregisterReceiver(receiver)
                 receiverRegistered = false
@@ -807,6 +1081,14 @@ class BoxService(private val service: Service, private val platformInterface: Pl
 
     @OptIn(DelicateCoroutinesApi::class)
     internal fun onStartCommand(intent: Intent?): Int {
+        if (intent != null) {
+            when (status.value) {
+                Status.Starting, Status.Started -> return Service.START_STICKY
+                Status.Stopping -> return queueStart(intent)
+                Status.Stopped -> if (cleanupJob != null) return queueStart(intent)
+                else -> return Service.START_STICKY
+            }
+        }
         if (status.value != Status.Stopped) return Service.START_STICKY
         // A start the system performed on its own (process killed, service recreated)
         // arrives with a null intent. Resurrect the tunnel only if the user last had it
@@ -816,8 +1098,16 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             service.stopSelf()
             return Service.START_NOT_STICKY
         }
+        runtimeResourcesOwner = platformInterface
+        synchronized(closedServers) { closedServers.clear() }
+        val generation = synchronized(lifecycleLock) {
+            startRequestToken++
+            lifecycleGeneration.incrementAndGet().also {
+                stopRequested = false
+                shuttingDown = false
+            }
+        }
         status.value = Status.Starting
-        stopRequested = false
         wakeRecoveryPolicy.reset(Application.powerManager.isInteractive, SystemClock.elapsedRealtime())
 
         if (!receiverRegistered) {
@@ -841,14 +1131,24 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         }
 
         GlobalScope.launch(Dispatchers.IO) {
-            Settings.startedByUser = true
-            try {
-                startCommandServer()
-            } catch (e: Exception) {
-                stopAndAlert(Alert.StartCommandServer, e.message)
-                return@launch
+            serviceReloadMutex.withLock {
+                val server = try {
+                    startCommandServer(generation)
+                } catch (e: Exception) {
+                    if (isCurrentGeneration(generation)) {
+                        stopAndAlert(generation, null, Alert.StartCommandServer, e.message)
+                    }
+                    return@withLock
+                } ?: return@withLock
+                if (!isCurrentGeneration(generation) || runtimeResourcesOwner !== platformInterface) {
+                    releaseStaleServer(server)
+                    return@withLock
+                }
+                startService(generation, server)
+                synchronized(lifecycleLock) {
+                    if (isCurrentGeneration(generation)) Settings.startedByUser = true
+                }
             }
-            startService()
         }
         return Service.START_STICKY
     }
@@ -856,19 +1156,29 @@ class BoxService(private val service: Service, private val platformInterface: Pl
     internal fun onBind(): IBinder = binder
 
     internal fun onDestroy() {
-        destroyed = true
-        shuttingDown = true
+        synchronized(lifecycleLock) {
+            lifecycleGeneration.incrementAndGet()
+            destroyed = true
+            shuttingDown = true
+            pendingStartIntent = null
+            startRequestToken++
+            Settings.startedByUser = false
+        }
+        AppProxy.markNotReady()
+        AppProxy.endReload()
         runCatching { status.removeObserver(tunnelStatusObserver) }
             .onFailure { Log.w(TAG, "tunnel status observer detach failed", it) }
-        tunnelStatus = null
-        runBlocking(Dispatchers.IO) {
-            stopNetworkRecovery()
-            runCatching { DefaultNetworkMonitor.stop() }
-                .onFailure { Log.w(TAG, "default network monitor stop failed", it) }
-            stopOlcRtc("olcRTC destroy stop failed")
+        clearTunnelStatus()
+        // Main must not block on the reload mutex: an in-flight start/reload may be waiting
+        // for Dispatchers.Main. The IO coroutine serializes native teardown behind it.
+        GlobalScope.launch(Dispatchers.IO) {
+            serviceReloadMutex.withLock {
+                val server = synchronized(lifecycleLock) { commandServer.also { commandServer = null } }
+                closeRuntimeResources(server, "olcRTC destroy stop failed")
+            }
+            recoveryScope.cancel()
+            binder.close()
         }
-        recoveryScope.cancel()
-        binder.close()
     }
 
     internal fun onRevoke() {

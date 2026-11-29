@@ -43,7 +43,7 @@ object CrashReportManager {
     private const val JVM_LOG_FILE_NAME = "jvm.log"
     private const val CONFIG_FILE_NAME = "configuration.json"
     private const val READ_MARKER_FILE_NAME = ".read"
-    private const val CRASH_REPORTS_DIR_NAME = "crash_reports"
+    internal const val CRASH_REPORTS_DIR_NAME = "crash_reports"
     private const val PENDING_JVM_CRASH_FILE_NAME = "CrashReport-JVM.log"
     private const val PENDING_JVM_METADATA_FILE_NAME = "CrashReport-JVM-metadata.json"
 
@@ -63,6 +63,7 @@ object CrashReportManager {
         this.workingDir = workingDir
         this.baseDir = baseDir
         archivePendingJvmCrashReport()
+        archivePendingNativeCrashReport()
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             writePendingJvmCrashReport(thread, throwable)
@@ -132,6 +133,18 @@ object CrashReportManager {
             }
             configFile.delete()
         }
+    }
+
+    private fun archivePendingNativeCrashReport() {
+        val configFile = File(baseDir, CONFIG_FILE_NAME)
+        if (!configFile.isFile) return
+        val modifiedAt = configFile.lastModified()
+        val content = runCatching { configFile.readText() }.getOrNull()?.trim()
+        configFile.delete()
+        if (content.isNullOrEmpty()) return
+        val reportDir = nextAvailableReportDir(Date(modifiedAt))
+        reportDir.mkdirs()
+        runCatching { ConfigRedaction.writeRedactedConfig(reportDir, content) }
     }
 
     private fun scanCrashReports(): List<CrashReport> {
@@ -216,6 +229,7 @@ object CrashReportManager {
         strippedDir.deleteRecursively()
         report.directory.copyRecursively(strippedDir, overwrite = true)
         File(strippedDir, READ_MARKER_FILE_NAME).delete()
+        File(strippedDir, ".config-redacted").delete()
         File(strippedDir, ConfigRedaction.MARKER_FILE_NAME).delete()
         if (!includeConfig) {
             File(strippedDir, CONFIG_FILE_NAME).delete()

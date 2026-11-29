@@ -15,6 +15,8 @@ import java.security.SecureRandom
 
 /** Owns the optional olcRTC process that feeds a generated local SOCKS outbound. */
 internal class OlcRtcRuntimeController(private val service: Service) {
+    private val lifecycleLock = Any()
+
     /**
      * The carrier's local SOCKS listener. Loopback is shared by every app on the device, so
      * a fixed, open port let any app use the tunnel, including apps excluded from it, and
@@ -61,18 +63,18 @@ internal class OlcRtcRuntimeController(private val service: Service) {
      *
      * Returns the endpoint sing-box must dial, or null when the profile is not olcRTC.
      */
-    fun startForProfile(configFile: File): LocalEndpoint? {
+    fun startForProfile(configFile: File): LocalEndpoint? = synchronized(lifecycleLock) {
         val sourceFile = File(configFile.parentFile, configFile.nameWithoutExtension + ".vless")
         val source = sourceFile.takeIf(File::isFile)?.readText()?.trim().orEmpty()
         if (!OlcRtcUri.isUri(source)) {
-            stop()
-            return null
+            stopLocked()
+            return@synchronized null
         }
         session?.let { current ->
-            if (shouldReuseRunningProfile(current.source, source, Mobile.isRunning())) return current.endpoint
+            if (shouldReuseRunningProfile(current.source, source, Mobile.isRunning())) return@synchronized current.endpoint
         }
         val profile = OlcRtcUri.parse(source)
-        stop()
+        stopLocked()
 
         val next = Session(source, LocalEndpoint.random())
         session = next
@@ -82,7 +84,7 @@ internal class OlcRtcRuntimeController(private val service: Service) {
             if (session === next) session = null
             throw exception
         }
-        return next.endpoint
+        next.endpoint
     }
 
     /**
@@ -90,16 +92,16 @@ internal class OlcRtcRuntimeController(private val service: Service) {
      * stays valid and no reload is needed. Returns false when there was nothing to restart.
      * Throws when the carrier could not come back; the session is kept for the next attempt.
      */
-    fun restartIfDead(): Boolean {
-        val current = session ?: return false
-        if (Mobile.isRunning()) return false
+    fun restartIfDead(): Boolean = synchronized(lifecycleLock) {
+        val current = session ?: return@synchronized false
+        if (Mobile.isRunning()) return@synchronized false
         launch(OlcRtcUri.parse(current.source), current.endpoint)
         if (session !== current) {
-            // Stopped or replaced while this start was waiting for the carrier.
+            // Defensive: lifecycleLock currently makes replacement during launch impossible.
             stopRuntime()
-            return false
+            return@synchronized false
         }
-        return true
+        true
     }
 
     private fun launch(profile: OlcRtcUri.Profile, endpoint: LocalEndpoint) {
@@ -150,21 +152,27 @@ internal class OlcRtcRuntimeController(private val service: Service) {
             )
         } catch (exception: Exception) {
             runCatching { Mobile.stop() }
+            runCatching { Mobile.setLogWriter(LogWriter { _ -> }) }
+            runCatching { Mobile.setProtector(null) }
             throw diagnosticFailure(exception, sensitiveValues)
         }
     }
 
-    fun stop() {
+    fun stop() = synchronized(lifecycleLock) {
+        stopLocked()
+    }
+
+    private fun stopLocked() {
         session = null
         stopRuntime()
     }
 
     private fun stopRuntime() {
-        if (Mobile.isRunning()) Mobile.stop()
+        runCatching { if (Mobile.isRunning()) Mobile.stop() }
         // The mobile API is process-global. Do not retain a stopped Service through its callback
-        // or apply its VPN protection to a later proxy-only service.
-        Mobile.setLogWriter(LogWriter { _ -> })
-        Mobile.setProtector(null)
+        // or apply its VPN protection to a later proxy-only service, even if stop failed.
+        runCatching { Mobile.setLogWriter(LogWriter { _ -> }) }
+        runCatching { Mobile.setProtector(null) }
     }
 
     /**

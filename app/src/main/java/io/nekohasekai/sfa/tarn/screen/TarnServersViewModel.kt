@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import io.nekohasekai.mobile.Mobile
 import io.nekohasekai.sfa.Application
 import io.nekohasekai.sfa.R
+import io.nekohasekai.sfa.bg.BoxService
+import io.nekohasekai.sfa.constant.Status
 import io.nekohasekai.sfa.database.ProfileManager
 import io.nekohasekai.sfa.database.Settings
 import io.nekohasekai.sfa.tarn.data.Latency
@@ -169,6 +171,8 @@ class TarnServersViewModel : ViewModel() {
      * at the `withContext` boundary.
      */
     fun probeAll() {
+        val status = BoxService.tunnelStatus
+        if (status != null && status != Status.Stopped) return
         val servers = _uiState.value.servers
         probeJob?.cancel()
         if (servers.isEmpty()) {

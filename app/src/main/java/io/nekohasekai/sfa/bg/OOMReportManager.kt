@@ -40,7 +40,7 @@ object OOMReportManager {
     private const val GO_LOG_FILE_NAME = "go.log"
     private const val CMDLINE_FILE_NAME = "cmdline"
     private const val READ_MARKER_FILE_NAME = ".read"
-    private const val OOM_REPORTS_DIR_NAME = "oom_reports"
+    internal const val OOM_REPORTS_DIR_NAME = "oom_reports"
 
     private val timestampFormat = SimpleDateFormat("yyyy-MM-dd'T'HH-mm-ss", Locale.US).apply {
         timeZone = TimeZone.getTimeZone("UTC")
@@ -156,6 +156,7 @@ object OOMReportManager {
         strippedDir.deleteRecursively()
         report.directory.copyRecursively(strippedDir, overwrite = true)
         File(strippedDir, READ_MARKER_FILE_NAME).delete()
+        File(strippedDir, ".config-redacted").delete()
         File(strippedDir, ConfigRedaction.MARKER_FILE_NAME).delete()
         if (!includeConfig) {
             File(strippedDir, CONFIG_FILE_NAME).delete()

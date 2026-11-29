@@ -3,6 +3,7 @@ package io.nekohasekai.sfa.bg
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.URI
 import java.util.Locale
 
 /**
@@ -18,7 +19,7 @@ import java.util.Locale
  * had to be masked.
  */
 object ConfigRedaction {
-    const val MARKER_FILE_NAME = ".config-redacted"
+    const val MARKER_FILE_NAME = ".config-redacted-v2"
     private const val REDACTED = "redacted"
 
     /**
@@ -49,7 +50,13 @@ object ConfigRedaction {
         "authentication",
         "cookie",
         "username",
+        "path",
+        "plugin_opts",
+        "query",
+        "fragment",
     )
+
+    private val URL_KEYS = setOf("address", "url", "download_url", "server_url", "control_url")
 
     fun redactConfig(json: String): String {
         val root = JSONObject(json)
@@ -93,8 +100,11 @@ object ConfigRedaction {
                     redactAllValues || normalizedKey == "header" || normalizedKey == "headers" || normalizedKey.endsWith("_headers"),
                 )
                 is JSONArray -> redactArray(value, redactAllValues)
-                is String -> if (value.isNotEmpty() && (redactAllValues || normalizedKey in SECRET_KEYS)) {
-                    obj.put(key, REDACTED)
+                is String -> if (value.isNotEmpty()) {
+                    when {
+                        redactAllValues || normalizedKey in SECRET_KEYS -> obj.put(key, REDACTED)
+                        normalizedKey in URL_KEYS -> obj.put(key, redactUrl(value))
+                    }
                 }
             }
         }
@@ -108,6 +118,18 @@ object ConfigRedaction {
             }
         }
     }
+
+    private fun redactUrl(value: String): String = runCatching {
+        val uri = URI(value)
+        if (
+            (uri.scheme.equals("https", true) || uri.scheme.equals("http", true)) &&
+            !uri.host.isNullOrEmpty()
+        ) {
+            URI(uri.scheme, null, uri.host, uri.port, null, null, null).toASCIIString()
+        } else {
+            REDACTED
+        }
+    }.getOrDefault(REDACTED)
 
     private fun normalizeKey(key: String): String = key.lowercase(Locale.US).replace('-', '_')
 }

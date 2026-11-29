@@ -10,6 +10,7 @@ import io.nekohasekai.sfa.bg.UpdateProfileWork
 import io.nekohasekai.sfa.database.Profile
 import io.nekohasekai.sfa.database.ProfileManager
 import io.nekohasekai.sfa.database.TypedProfile
+import io.nekohasekai.sfa.utils.ClientConfigSanitizer
 import io.nekohasekai.sfa.utils.HTTPClient
 import io.nekohasekai.sfa.utils.SubscriptionFetcher
 import io.nekohasekai.sfa.utils.UnsupportedSubscriptionFormatException
@@ -332,8 +333,9 @@ class NewProfileViewModel(application: Application) : AndroidViewModel(applicati
             }
 
         // Validate config
-        Libbox.checkConfig(configContent)
-        configFile.writeText(configContent)
+        val sanitized = ClientConfigSanitizer.sanitize(configContent)
+        Libbox.checkConfig(sanitized)
+        configFile.writeText(sanitized)
 
         // Create profile in database and select it
         ProfileManager.create(profile, andSelect = true)
@@ -368,8 +370,8 @@ class NewProfileViewModel(application: Application) : AndroidViewModel(applicati
 
         // Fetch initial config - this MUST succeed for remote profiles
         val content = HTTPClient().use { it.getString(remoteUrl) }
-        Libbox.checkConfig(content)
-        val configContent = content
+        val configContent = ClientConfigSanitizer.sanitize(content)
+        Libbox.checkConfig(configContent)
 
         configFile.writeText(configContent)
 

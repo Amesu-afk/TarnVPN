@@ -53,7 +53,9 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.sfa.R
+import io.nekohasekai.sfa.bg.BoxService
 import io.nekohasekai.sfa.compose.topbar.OverrideTopBar
+import io.nekohasekai.sfa.constant.Status
 import io.nekohasekai.sfa.database.Settings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -126,6 +128,8 @@ fun FDroidMirrorScreen(navController: NavController) {
     }
 
     fun testAllMirrors() {
+        val status = BoxService.tunnelStatus
+        if (status != null && status != Status.Stopped) return
         isTesting = true
         latencyResults.clear()
         latencyErrors.clear()

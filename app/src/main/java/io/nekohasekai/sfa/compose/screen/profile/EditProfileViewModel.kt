@@ -13,6 +13,7 @@ import io.nekohasekai.sfa.database.Profile
 import io.nekohasekai.sfa.database.ProfileManager
 import io.nekohasekai.sfa.database.Settings
 import io.nekohasekai.sfa.database.TypedProfile
+import io.nekohasekai.sfa.utils.ClientConfigSanitizer
 import io.nekohasekai.sfa.utils.HTTPClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -256,12 +257,13 @@ class EditProfileViewModel(application: Application) : AndroidViewModel(applicat
 
                 // Fetch remote config
                 val content = HTTPClient().use { it.getString(profile.typed.remoteURL) }
-                Libbox.checkConfig(content)
+                val sanitized = ClientConfigSanitizer.sanitize(content)
+                Libbox.checkConfig(sanitized)
 
                 // Check if content changed
                 val file = File(profile.typed.path)
-                if (!file.exists() || file.readText() != content) {
-                    file.writeText(content)
+                if (!file.exists() || file.readText() != sanitized) {
+                    file.writeText(sanitized)
                     if (profile.id == Settings.selectedProfile) {
                         selectedProfileUpdated = true
                     }

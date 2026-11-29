@@ -66,6 +66,48 @@ class ConfigRedactionTest {
     }
 
     @Test
+    fun `transport paths plugin options and URL credentials are redacted`() {
+        val redacted = ConfigRedaction.redactConfig(
+            """
+            {
+              "outbounds": [{
+                "type": "vless",
+                "transport": {"type": "ws", "path": "/ws/live-token"},
+                "plugin_opts": "shadow-tls;password=live-password"
+              }],
+              "dns": {"servers": [{"address": "https://user:pass@example.com/dns-query?token=live-token"}]}
+            }
+            """.trimIndent(),
+        )
+        val root = JSONObject(redacted)
+        val outbound = root.getJSONArray("outbounds").getJSONObject(0)
+        assertEquals("redacted", outbound.getJSONObject("transport").getString("path"))
+        assertEquals("redacted", outbound.getString("plugin_opts"))
+        assertEquals("https://example.com", root.getJSONObject("dns").getJSONArray("servers").getJSONObject(0).getString("address"))
+        assertFalse(redacted.contains("live-token"))
+        assertFalse(redacted.contains("live-password"))
+    }
+
+    @Test
+    fun `malformed and non HTTP URLs fail closed`() {
+        val redacted = ConfigRedaction.redactConfig(
+            """
+            {
+              "download_url": "https://user:pass@example.com/bad path?token=live-token",
+              "server_url": "socks5://user:pass@example.com:1080/private",
+              "control_url": "https:user:pass@example.com/private"
+            }
+            """.trimIndent(),
+        )
+        val root = JSONObject(redacted)
+        assertEquals("redacted", root.getString("download_url"))
+        assertEquals("redacted", root.getString("server_url"))
+        assertEquals("redacted", root.getString("control_url"))
+        assertFalse(redacted.contains("live-token"))
+        assertFalse(redacted.contains("user:pass"))
+    }
+
+    @Test
     fun `JVM crash snapshot is redacted before the report file is written`() {
         val reportDir = temporaryFolder.newFolder("report")
         val raw = """{"outbounds":[{"uuid":"live-secret","server":"example.com"}]}"""
@@ -75,6 +117,21 @@ class ConfigRedactionTest {
         val written = File(reportDir, "configuration.json").readText()
         assertFalse(written.contains("live-secret"))
         assertTrue(written.contains("example.com"))
+        assertTrue(File(reportDir, ConfigRedaction.MARKER_FILE_NAME).isFile)
+    }
+
+    @Test
+    fun `reports marked by an older redaction version are sanitized again`() {
+        val reportDir = temporaryFolder.newFolder("old-report")
+        File(reportDir, "configuration.json").writeText(
+            """{"outbounds":[{"transport":{"path":"/ws/live-token"}}]}""",
+        )
+        File(reportDir, ".config-redacted").createNewFile()
+
+        ConfigRedaction.redactReport(reportDir)
+
+        val written = File(reportDir, "configuration.json").readText()
+        assertFalse(written.contains("live-token"))
         assertTrue(File(reportDir, ConfigRedaction.MARKER_FILE_NAME).isFile)
     }
 

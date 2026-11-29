@@ -1,5 +1,7 @@
 package io.nekohasekai.sfa.utils
 
+import io.nekohasekai.sfa.bg.BoxService
+import io.nekohasekai.sfa.constant.Status
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.OutputStream
@@ -51,7 +53,12 @@ class HTTPClient(private val agent: String = userAgent) : Closeable {
         // SOCKS listener instead of out the system network: the hostname is resolved by the
         // core (over the configured DoH), not by the device. While down, there is nothing to
         // route into and the direct path below is the only one that can work.
-        val appProxy = AppProxy.descriptorIfTunnelStarted()
+        val status = BoxService.tunnelStatus
+        val appProxy = if (status != null && status != Status.Stopped) {
+            AppProxy.descriptorIfTunnelStarted() ?: error("VPN is starting, stopping, or not ready")
+        } else {
+            null
+        }
         if (appProxy != null && url.startsWith("https://", ignoreCase = true)) {
             TunneledHttp.get(
                 url = URL(url),
@@ -70,6 +77,10 @@ class HTTPClient(private val agent: String = userAgent) : Closeable {
                 },
             )
             return
+        }
+        val latestStatus = BoxService.tunnelStatus
+        if (latestStatus != null && latestStatus != Status.Stopped) {
+            error("VPN state changed before direct request")
         }
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         var target = URL(url)

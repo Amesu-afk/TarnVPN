@@ -2,9 +2,13 @@ package io.nekohasekai.sfa.update
 
 import android.content.Context
 import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.sfa.bg.BoxService
+import io.nekohasekai.sfa.constant.Status
 import io.nekohasekai.sfa.database.Settings
 
 fun checkFDroidUpdate(context: Context): UpdateInfo? {
+    val status = BoxService.tunnelStatus
+    if (status != null && status != Status.Stopped) return null
     val packageName = context.packageName
 
     @Suppress("DEPRECATION")

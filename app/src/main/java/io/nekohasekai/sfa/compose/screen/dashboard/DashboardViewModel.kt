@@ -13,6 +13,7 @@ import io.nekohasekai.sfa.database.ProfileManager
 import io.nekohasekai.sfa.database.Settings
 import io.nekohasekai.sfa.database.TypedProfile
 import io.nekohasekai.sfa.utils.AppLifecycleObserver
+import io.nekohasekai.sfa.utils.ClientConfigSanitizer
 import io.nekohasekai.sfa.utils.CommandClient
 import io.nekohasekai.sfa.utils.CommandTarget
 import io.nekohasekai.sfa.utils.HTTPClient
@@ -368,13 +369,14 @@ class DashboardViewModel :
             try {
                 // Fetch remote config
                 val content = HTTPClient().use { it.getString(profile.typed.remoteURL) }
-                Libbox.checkConfig(content)
+                val sanitized = ClientConfigSanitizer.sanitize(content)
+                Libbox.checkConfig(sanitized)
 
                 // Check if content changed
                 val file = File(profile.typed.path)
                 var contentChanged = false
-                if (!file.exists() || file.readText() != content) {
-                    file.writeText(content)
+                if (!file.exists() || file.readText() != sanitized) {
+                    file.writeText(sanitized)
                     contentChanged = true
                 }
 

@@ -49,7 +49,7 @@ class VPNService :
     }
 
     override fun autoDetectInterfaceControl(fd: Int) {
-        protect(fd)
+        if (!protect(fd)) error("VpnService.protect failed")
     }
 
     var systemProxyAvailable = false
@@ -186,11 +186,8 @@ class VPNService :
 
         val pfd =
             builder.establish() ?: error("android: the application is not prepared or is revoked")
-        service.fileDescriptor = pfd
-        return pfd.fd
+        return service.setFileDescriptor(pfd)
     }
 
     override fun sendNotification(notification: Notification) = service.sendNotification(notification)
-
-    override fun cancelNotification(identifier: String, typeID: Int) = service.cancelNotification(identifier, typeID)
 }

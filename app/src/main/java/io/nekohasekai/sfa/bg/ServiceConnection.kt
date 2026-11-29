@@ -25,6 +25,9 @@ class ServiceConnection(private val context: Context, callback: Callback, privat
 
     private val callback = ServiceCallback(callback)
     private var service: IService? = null
+    private var bound = false
+
+    val isBound get() = bound
 
     val status get() = service?.status?.let { Status.values()[it] } ?: Status.Stopped
 
@@ -35,34 +38,36 @@ class ServiceConnection(private val context: Context, callback: Callback, privat
                     Intent(context, Settings.serviceClass()).setAction(Action.SERVICE)
                 }
             }
-        context.bindService(intent, this, AppCompatActivity.BIND_AUTO_CREATE)
-        Log.d(TAG, "request connect")
+        bound = context.bindService(intent, this, AppCompatActivity.BIND_AUTO_CREATE)
+        Log.d(TAG, "request connect bound=$bound")
     }
 
     fun disconnect() {
+        if (bound) {
+            try {
+                context.unbindService(this)
+            } catch (_: IllegalArgumentException) {
+            }
+            bound = false
+        }
+        val current = service
+        service = null
         try {
-            context.unbindService(this)
-        } catch (_: IllegalArgumentException) {
+            current?.unregisterCallback(callback)
+        } catch (e: RemoteException) {
+            Log.e(TAG, "unregister service callback", e)
         }
         Log.d(TAG, "request disconnect")
     }
 
     fun reconnect() {
-        try {
-            context.unbindService(this)
-        } catch (_: IllegalArgumentException) {
-        }
-        val intent =
-            runBlocking {
-                withContext(Dispatchers.IO) {
-                    Intent(context, Settings.serviceClass()).setAction(Action.SERVICE)
-                }
-            }
-        context.bindService(intent, this, AppCompatActivity.BIND_AUTO_CREATE)
+        disconnect()
+        connect()
         Log.d(TAG, "request reconnect")
     }
 
     override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+        bound = true
         val service = IService.Stub.asInterface(binder)
         this.service = service
         try {
@@ -75,8 +80,10 @@ class ServiceConnection(private val context: Context, callback: Callback, privat
     }
 
     override fun onServiceDisconnected(name: ComponentName?) {
+        val current = service
+        service = null
         try {
-            service?.unregisterCallback(callback)
+            current?.unregisterCallback(callback)
         } catch (e: RemoteException) {
             Log.e(TAG, "cleanup service connection", e)
         }

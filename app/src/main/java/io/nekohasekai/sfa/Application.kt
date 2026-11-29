@@ -14,6 +14,7 @@ import androidx.core.content.getSystemService
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.SetupOptions
 import io.nekohasekai.sfa.bg.AppChangeReceiver
+import io.nekohasekai.sfa.bg.ConfigRedaction
 import io.nekohasekai.sfa.bg.CrashReportManager
 import io.nekohasekai.sfa.bg.OOMReportManager
 import io.nekohasekai.sfa.bg.UpdateProfileWork
@@ -59,8 +60,15 @@ class Application : Application() {
         tempDir.mkdirs()
         if (workingDir != null) {
             workingDir.mkdirs()
+            // A native crash can leave the latest raw snapshot outside a report directory.
+            // CrashReportManager archives it with redaction before deleting the original.
             CrashReportManager.install(workingDir, baseDir)
             OOMReportManager.install(workingDir)
+            // Native crash/OOM snapshots are written before any UI opens. Sanitize them
+            // synchronously at process startup, before DocumentsProvider or report screens
+            // can expose the external working directory.
+            ConfigRedaction.redactReports(File(workingDir, CrashReportManager.CRASH_REPORTS_DIR_NAME))
+            ConfigRedaction.redactReports(File(workingDir, OOMReportManager.OOM_REPORTS_DIR_NAME))
         }
 
         @Suppress("OPT_IN_USAGE")

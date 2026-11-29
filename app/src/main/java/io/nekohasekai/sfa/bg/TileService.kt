@@ -6,14 +6,20 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import androidx.annotation.RequiresApi
 import io.nekohasekai.sfa.constant.Status
+import kotlinx.coroutines.Job
 
 @RequiresApi(24)
 class TileService :
     TileService(),
     ServiceConnection.Callback {
     private val connection = ServiceConnection(this, this)
+    private var serviceStartJob: Job? = null
+    private var listening = false
 
     override fun onServiceStatusChanged(status: Status) {
+        // The callback can arrive after onStopListening(), when qsTile is already null. The
+        // binding still has to be released or it keeps VpnService (and its NetworkAgent) alive.
+        if (status == Status.Stopped) connection.disconnect()
         qsTile?.apply {
             state =
                 when (status) {
@@ -29,12 +35,24 @@ class TileService :
 
     override fun onStartListening() {
         super.onStartListening()
+        listening = true
         connection.connect()
     }
 
     override fun onStopListening() {
+        listening = false
+        serviceStartJob?.cancel()
+        serviceStartJob = null
         connection.disconnect()
         super.onStopListening()
+    }
+
+    override fun onDestroy() {
+        listening = false
+        serviceStartJob?.cancel()
+        serviceStartJob = null
+        connection.disconnect()
+        super.onDestroy()
     }
 
     override fun onClick() {
@@ -50,7 +68,14 @@ class TileService :
 
     private fun toggleService() {
         when (connection.status) {
-            Status.Stopped -> BoxService.start()
+            Status.Stopped -> {
+                serviceStartJob?.cancel()
+                serviceStartJob = BoxService.start(
+                    onStarted = {
+                        if (listening && !connection.isBound) connection.connect()
+                    },
+                )
+            }
             // A transitional state stops too, so the tile stays a way out when the app's own
             // button is out of reach. The service treats a repeat as "force it".
             Status.Started, Status.Starting, Status.Stopping -> BoxService.stop()

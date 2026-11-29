@@ -13,6 +13,7 @@ import io.nekohasekai.sfa.Application
 import io.nekohasekai.sfa.database.ProfileManager
 import io.nekohasekai.sfa.database.Settings
 import io.nekohasekai.sfa.database.TypedProfile
+import io.nekohasekai.sfa.utils.ClientConfigSanitizer
 import io.nekohasekai.sfa.utils.HTTPClient
 import java.io.File
 import java.util.Date
@@ -76,10 +77,11 @@ class UpdateProfileWork {
                 }
                 try {
                     val content = HTTPClient().use { it.getString(profile.typed.remoteURL) }
-                    Libbox.checkConfig(content)
+                    val sanitized = ClientConfigSanitizer.sanitize(content)
+                    Libbox.checkConfig(sanitized)
                     val file = File(profile.typed.path)
-                    if (file.readText() != content) {
-                        File(profile.typed.path).writeText(content)
+                    if (file.readText() != sanitized) {
+                        File(profile.typed.path).writeText(sanitized)
                         if (profile.id == selectedProfile) {
                             selectedProfileUpdated = true
                         }

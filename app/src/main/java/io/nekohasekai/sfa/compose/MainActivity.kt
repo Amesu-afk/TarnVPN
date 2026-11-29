@@ -76,7 +76,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
@@ -164,6 +163,8 @@ class MainActivity :
     private val connection = ServiceConnection(this, this)
     private lateinit var dashboardViewModel: DashboardViewModel
     private var currentServiceStatus by mutableStateOf(Status.Stopped)
+    private var serviceStartInProgress = false
+    private var serviceStartJob: Job? = null
     private var currentAlert by mutableStateOf<Pair<Alert, String?>?>(null)
     private var showLocationPermissionDialog by mutableStateOf(false)
     private var showBackgroundLocationDialog by mutableStateOf(false)
@@ -438,18 +439,26 @@ class MainActivity :
     private fun startService0() {
         lifecycleScope.launch(Dispatchers.IO) {
             if (Settings.rebuildServiceMode()) {
-                connection.reconnect()
+                withContext(Dispatchers.Main) { connection.disconnect() }
             }
             if (Settings.serviceMode == ServiceMode.VPN) {
                 if (prepare()) {
                     return@launch
                 }
             }
-            val intent = Intent(Application.application, Settings.serviceClass())
             withContext(Dispatchers.Main) {
-                ContextCompat.startForegroundService(this@MainActivity, intent)
+                serviceStartInProgress = true
+                Settings.startedByUser = true
+                serviceStartJob?.cancel()
+                serviceStartJob = BoxService.start(
+                    onStarted = {
+                        if (!isDestroyed && !connection.isBound) connection.connect()
+                    },
+                    onFailed = {
+                        serviceStartInProgress = false
+                    },
+                )
             }
-            Settings.startedByUser = true
         }
     }
 
@@ -1390,6 +1399,13 @@ class MainActivity :
 
     override fun onServiceStatusChanged(status: Status) {
         currentServiceStatus = status
+        if (status != Status.Stopped) {
+            serviceStartInProgress = false
+        } else if (!serviceStartInProgress) {
+            // A bound VpnService can outlive stopSelf(). Release it so Android tears down
+            // the platform network even when an allowed app still has bound sockets.
+            connection.disconnect()
+        }
         // Update service status in ViewModels
         if (::dashboardViewModel.isInitialized) {
             dashboardViewModel.updateServiceStatus(status)
@@ -1401,6 +1417,7 @@ class MainActivity :
     }
 
     override fun onServiceAlert(type: Alert, message: String?) {
+        serviceStartInProgress = false
         when (type) {
             Alert.RequestLocationPermission -> {
                 return requestLocationPermission()
@@ -1461,6 +1478,9 @@ class MainActivity :
     }
 
     override fun onDestroy() {
+        serviceStartInProgress = false
+        serviceStartJob?.cancel()
+        serviceStartJob = null
         connection.disconnect()
         super.onDestroy()
     }

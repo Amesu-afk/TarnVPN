@@ -1,5 +1,6 @@
 package io.nekohasekai.sfa
 
+import android.content.Context
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.os.CancellationSignal
@@ -31,6 +32,14 @@ class WorkingDirectoryProvider : DocumentsProvider() {
             DocumentsContract.Document.COLUMN_LAST_MODIFIED,
             DocumentsContract.Document.COLUMN_FLAGS,
             DocumentsContract.Document.COLUMN_SIZE,
+        )
+
+        private val SENSITIVE_NAMES = setOf(
+            "cache.db",
+            "configuration.json",
+            "crash_reports",
+            "oom_reports",
+            "oom_draft",
         )
     }
 
@@ -67,7 +76,10 @@ class WorkingDirectoryProvider : DocumentsProvider() {
         val result = MatrixCursor(projection ?: DEFAULT_DOCUMENT_PROJECTION)
         val parent = getFileForDocId(parentDocumentId)
         parent.listFiles()?.forEach { file ->
-            includeFile(result, getDocIdForFile(file), file)
+            if (file.name in SENSITIVE_NAMES || file.name.startsWith("CrashReport-")) return@forEach
+            val documentId = getDocIdForFile(file)
+            if (isSensitiveDocumentId(documentId)) return@forEach
+            includeFile(result, documentId, file)
         }
         return result
     }
@@ -79,20 +91,28 @@ class WorkingDirectoryProvider : DocumentsProvider() {
     }
 
     override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
+        validateDisplayName(displayName)
         val parent = getFileForDocId(parentDocumentId)
         val file = File(parent, displayName)
-
         if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
             file.mkdirs()
         } else {
             file.createNewFile()
         }
-
-        return getDocIdForFile(file)
+        val documentId = getDocIdForFile(file)
+        if (isSensitiveDocumentId(documentId)) {
+            file.delete()
+            throw SecurityException("Reserved document name")
+        }
+        return documentId
     }
 
     override fun deleteDocument(documentId: String) {
-        val file = getFileForDocId(documentId)
+        if (documentId == ROOT_DOC_ID) throw SecurityException("Working directory root cannot be deleted")
+        val file = getLogicalFileForDocId(documentId)
+        if (file.canonicalFile != file.absoluteFile) {
+            throw SecurityException("Symbolic links cannot be deleted")
+        }
         if (file.isDirectory) {
             file.deleteRecursively()
         } else {
@@ -101,29 +121,77 @@ class WorkingDirectoryProvider : DocumentsProvider() {
     }
 
     override fun renameDocument(documentId: String, displayName: String): String {
-        val file = getFileForDocId(documentId)
+        if (documentId == ROOT_DOC_ID) throw SecurityException("Working directory root cannot be renamed")
+        validateDisplayName(displayName)
+        val file = getLogicalFileForDocId(documentId)
+        if (file.canonicalFile != file.absoluteFile) {
+            throw SecurityException("Symbolic links cannot be renamed")
+        }
         val newFile = File(file.parentFile, displayName)
-        file.renameTo(newFile)
-        return getDocIdForFile(newFile)
+        val base = baseDir.canonicalFile
+        val canonicalTarget = newFile.canonicalFile
+        if (canonicalTarget != base && !canonicalTarget.path.startsWith(base.path + File.separator)) {
+            throw SecurityException("Document escapes working directory")
+        }
+        if (!file.renameTo(newFile)) throw IllegalStateException("Rename failed")
+        val renamedId = getDocIdForFile(newFile)
+        if (isSensitiveDocumentId(renamedId)) {
+            newFile.renameTo(file)
+            throw SecurityException("Reserved document name")
+        }
+        return renamedId
     }
 
     override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
         val parent = getFileForDocId(parentDocumentId)
         val child = getFileForDocId(documentId)
-        return child.absolutePath.startsWith(parent.absolutePath)
+        return child == parent || child.path.startsWith(parent.path + File.separator)
     }
 
-    private fun getFileForDocId(documentId: String): File {
-        if (documentId == ROOT_DOC_ID) {
-            return baseDir
+    private fun getFileForDocId(documentId: String): File = getLogicalFileForDocId(documentId).canonicalFile
+
+    private fun getLogicalFileForDocId(documentId: String): File {
+        if (documentId == ROOT_DOC_ID) return baseDir.canonicalFile
+        validateDocumentId(documentId)
+        val base = baseDir.canonicalFile
+        val logical = File(base, documentId)
+        val candidate = logical.canonicalFile
+        if (candidate != base && !candidate.path.startsWith(base.path + File.separator)) {
+            throw SecurityException("Document escapes working directory")
         }
-        return File(baseDir, documentId)
+        val relative = candidate.relativeTo(base).path.replace(File.separatorChar, '/')
+        if (isSensitiveDocumentId(documentId) || isSensitiveDocumentId(relative)) {
+            throw SecurityException("Reserved document")
+        }
+        return logical
+    }
+
+    private fun validateDocumentId(documentId: String) {
+        if (documentId.isBlank() || documentId.startsWith("/") || documentId.startsWith("\\")) {
+            throw SecurityException("Invalid document id")
+        }
+        if (documentId.split('/', '\\').any { it == ".." || it == "." }) {
+            throw SecurityException("Invalid document id")
+        }
+    }
+
+    private fun validateDisplayName(displayName: String) {
+        if (displayName.isBlank() || displayName == "." || displayName == ".." ||
+            displayName.contains('/') || displayName.contains('\\') || displayName in SENSITIVE_NAMES ||
+            displayName.startsWith("CrashReport-")
+        ) {
+            throw SecurityException("Invalid document name")
+        }
+    }
+
+    private fun isSensitiveDocumentId(documentId: String): Boolean {
+        val first = documentId.substringBefore('/')
+        return first in SENSITIVE_NAMES || first.startsWith("CrashReport-")
     }
 
     private fun getDocIdForFile(file: File): String {
         val path = file.absolutePath
         val basePath = baseDir.absolutePath
-
         return if (path == basePath) {
             ROOT_DOC_ID
         } else {
@@ -133,7 +201,6 @@ class WorkingDirectoryProvider : DocumentsProvider() {
 
     private fun includeFile(result: MatrixCursor, documentId: String, file: File) {
         var flags = 0
-
         if (file.isDirectory) {
             flags = flags or DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE
         } else {

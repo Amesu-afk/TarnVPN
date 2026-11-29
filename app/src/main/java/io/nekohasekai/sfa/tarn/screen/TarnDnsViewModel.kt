@@ -2,6 +2,8 @@ package io.nekohasekai.sfa.tarn.screen
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import io.nekohasekai.sfa.bg.BoxService
+import io.nekohasekai.sfa.constant.Status
 import io.nekohasekai.sfa.tarn.data.DnsOption
 import io.nekohasekai.sfa.tarn.data.Latency
 import io.nekohasekai.sfa.tarn.data.TarnDns
@@ -30,6 +32,8 @@ class TarnDnsViewModel : ViewModel() {
     }
 
     fun probeAll() {
+        val status = BoxService.tunnelStatus
+        if (status != null && status != Status.Stopped) return
         val options = _uiState.value.options
         // byId() falls back to DEFAULT when no valid custom address is saved — the id
         // check is what tells "a real custom entry" apart from that fallback.
