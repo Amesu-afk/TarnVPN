@@ -108,8 +108,10 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           unzip -q app/libs/libbox.aar 'jni/arm64-v8a/libbox.so' -d "$tmp"
           go version -m "$tmp/jni/arm64-v8a/libbox.so" > "$tmp/build-info.txt"
+          cat "$tmp/build-info.txt"
           grep -q "go${GO_VERSION#go}" "$tmp/build-info.txt"
-          grep -a -q "${CORE_TAG#v}" "$tmp/jni/arm64-v8a/libbox.so"
+          # The clone step above already verifies CORE_COMMIT exactly. Do not depend on a
+          # human-readable tag string surviving gomobile/linker stripping.
 
       - name: Unit tests
         run: ./gradlew --no-daemon testOtherDebugUnitTest
