@@ -1,5 +1,6 @@
 package io.nekohasekai.sfa.utils
 
+import android.os.Build
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -12,6 +13,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
 import java.util.Locale
+import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import kotlin.math.min
@@ -153,7 +155,23 @@ internal object TunneledHttp {
             true,
         ) as SSLSocket
         tls.soTimeout = minOf(15_000L, remainingMs(deadline)).toInt()
+        // createSocket(peerHost) only sets SNI/peer host; without endpoint identification
+        // the handshake accepts any publicly trusted certificate, including one issued
+        // for a completely different name. Require HTTPS identity against the target host.
+        // setEndpointIdentificationAlgorithm is API 24+; below that, verify the peer
+        // explicitly after the handshake — still before any request byte is sent.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            tls.sslParameters = tls.sslParameters.apply {
+                endpointIdentificationAlgorithm = "HTTPS"
+            }
+        }
         tls.startHandshake()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            val host = target.host
+            check(HttpsURLConnection.getDefaultHostnameVerifier().verify(host, tls.session)) {
+                "TLS hostname verification failed for $host"
+            }
+        }
         return tls
     }
 

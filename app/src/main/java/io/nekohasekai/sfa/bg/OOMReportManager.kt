@@ -165,6 +165,7 @@ object OOMReportManager {
             File(strippedDir, GO_LOG_FILE_NAME).delete()
         }
         Libbox.createZipArchive(strippedDir.path, zipFile.path, useAgeEncryption)
+        ConfigRedaction.restrictPermissions(zipFile)
         zipFile
     }
 

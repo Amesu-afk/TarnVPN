@@ -75,12 +75,17 @@ object CrashReportManager {
         try {
             val writer = StringWriter()
             throwable.printStackTrace(PrintWriter(writer))
-            File(workingDir, PENDING_JVM_CRASH_FILE_NAME).writeText(writer.toString())
+            val pendingCrash = File(workingDir, PENDING_JVM_CRASH_FILE_NAME)
+            pendingCrash.writeText(ConfigRedaction.redactLogText(writer.toString()))
+            ConfigRedaction.restrictPermissions(pendingCrash)
             val metadata = JSONObject().apply {
                 put("source", "Application")
                 put("crashedAt", formatTimestampISO8601(Date()))
                 put("exceptionName", throwable.javaClass.name)
-                put("exceptionReason", throwable.message ?: "")
+                put(
+                    "exceptionReason",
+                    ConfigRedaction.redactLogText(throwable.message ?: ""),
+                )
                 put("processName", Application.application.packageName)
                 put("appVersion", BuildConfig.VERSION_CODE.toString())
                 put("appMarketingVersion", BuildConfig.VERSION_NAME)
@@ -89,7 +94,9 @@ object CrashReportManager {
                     put("goVersion", Libbox.goVersion())
                 }
             }
-            File(workingDir, PENDING_JVM_METADATA_FILE_NAME).writeText(metadata.toString())
+            val pendingMetadata = File(workingDir, PENDING_JVM_METADATA_FILE_NAME)
+            pendingMetadata.writeText(metadata.toString())
+            ConfigRedaction.restrictPermissions(pendingMetadata)
         } catch (_: Throwable) {
         }
     }
@@ -118,10 +125,15 @@ object CrashReportManager {
         val crashDate = Date(crashFile.lastModified())
         val reportDir = nextAvailableReportDir(crashDate)
         reportDir.mkdirs()
-        crashFile.copyTo(File(reportDir, JVM_LOG_FILE_NAME), overwrite = true)
+        ConfigRedaction.restrictPermissions(reportDir, directory = true)
+        val archivedLog = File(reportDir, JVM_LOG_FILE_NAME)
+        crashFile.copyTo(archivedLog, overwrite = true)
+        ConfigRedaction.restrictPermissions(archivedLog)
         crashFile.delete()
         if (metadataFile.exists()) {
-            metadataFile.copyTo(File(reportDir, METADATA_FILE_NAME), overwrite = true)
+            val archivedMetadata = File(reportDir, METADATA_FILE_NAME)
+            metadataFile.copyTo(archivedMetadata, overwrite = true)
+            ConfigRedaction.restrictPermissions(archivedMetadata)
             metadataFile.delete()
         }
         if (configFile.exists()) {
@@ -144,6 +156,7 @@ object CrashReportManager {
         if (content.isNullOrEmpty()) return
         val reportDir = nextAvailableReportDir(Date(modifiedAt))
         reportDir.mkdirs()
+        ConfigRedaction.restrictPermissions(reportDir, directory = true)
         runCatching { ConfigRedaction.writeRedactedConfig(reportDir, content) }
     }
 
@@ -239,6 +252,7 @@ object CrashReportManager {
             File(strippedDir, JVM_LOG_FILE_NAME).delete()
         }
         Libbox.createZipArchive(strippedDir.path, zipFile.path, useAgeEncryption)
+        ConfigRedaction.restrictPermissions(zipFile)
         zipFile
     }
 

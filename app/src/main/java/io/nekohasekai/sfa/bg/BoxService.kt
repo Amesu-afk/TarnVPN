@@ -571,6 +571,9 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                     DefaultNetworkMonitor.start(platformInterface)
                     val olcRtcEndpoint = olcRtcRuntime.startForProfile(File(profile.typed.path))
                     SplitTunnelPolicy.updateTransitional(selection)
+                    // The reserved app-proxy port is released only here, milliseconds
+                    // before the core binds it — see AppProxy's squatting window note.
+                    AppProxy.releaseReservation()
                     server.startOrReloadService(
                         OlcRtcRuntimeController.applyLocalEndpoint(content, olcRtcEndpoint),
                         options,
@@ -713,6 +716,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                 }
                 val olcRtcEndpoint = olcRtcRuntime.startForProfile(File(profile.typed.path))
                 SplitTunnelPolicy.updateTransitional(selection)
+                AppProxy.releaseReservation()
                 server.startOrReloadService(
                     OlcRtcRuntimeController.applyLocalEndpoint(content, olcRtcEndpoint),
                     options,
@@ -941,6 +945,14 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         Log.i(TAG, "stopService status=${status.value} generation=${lifecycleGeneration.get()} stopRequested=$stopRequested server=${commandServer?.let { System.identityHashCode(it) }} descriptor=${tunDescriptors.handoff?.let { System.identityHashCode(it) }}")
         if (status.value == Status.Stopped) return
         val stopGeneration = synchronized(lifecycleLock) {
+            // Claim the deliberate stop synchronously, before the async graceful
+            // teardown below. Previously startedByUser was cleared only in
+            // terminate()/stopAndAlert(), so a process kill during the grace
+            // period let the sticky restart / watchdog resurrect a tunnel the
+            // user had just switched off. Every caller of stopService() is a
+            // deliberate-stop path (button via SERVICE_CLOSE, serviceStop,
+            // onRevoke), so clearing here cannot resurrect-suppress a reload.
+            Settings.startedByUser = false
             lifecycleGeneration.incrementAndGet().also { shuttingDown = true }
         }
         AppProxy.markNotReady()
@@ -1092,8 +1104,9 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         if (status.value != Status.Stopped) return Service.START_STICKY
         // A start the system performed on its own (process killed, service recreated)
         // arrives with a null intent. Resurrect the tunnel only if the user last had it
-        // up: terminate() and stopAndAlert() clear startedByUser, so a deliberate
-        // disconnect is never brought back behind the user's back.
+        // up: stopService() claims a deliberate stop synchronously (and terminate() /
+        // stopAndAlert() clear it as well), so a deliberate disconnect is never brought
+        // back behind the user's back — even if the process dies mid-teardown.
         if (intent == null && !Settings.startedByUser) {
             service.stopSelf()
             return Service.START_NOT_STICKY
@@ -1162,7 +1175,12 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             shuttingDown = true
             pendingStartIntent = null
             startRequestToken++
-            Settings.startedByUser = false
+            // Deliberately NOT clearing startedByUser: a system-initiated destroy
+            // (process kill under memory pressure) must leave the flag set so the
+            // sticky restart, watchdog and boot receiver can bring the tunnel
+            // back. A user-initiated stop already cleared it in stopService() /
+            // terminate() before onDestroy() runs, so this cannot resurrect a
+            // tunnel the user switched off.
         }
         AppProxy.markNotReady()
         AppProxy.endReload()

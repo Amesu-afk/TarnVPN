@@ -6,6 +6,7 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.IDN
 import java.net.URL
+import java.security.MessageDigest
 import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
 
@@ -25,10 +26,23 @@ import javax.net.ssl.HttpsURLConnection
  */
 object RuDirectDomainUpdater {
     private const val TAG = "RuDirectDomainUpdater"
+
+    // Pinned to an immutable commit with its expected SHA-256. The list decides which
+    // hostnames bypass the tunnel and resolve from the real address, so a compromised
+    // upstream must not be able to widen it silently: TLS alone does not authenticate
+    // the *contents* against a hostile or hijacked source repository. Bumping the
+    // list is a deliberate code change (new commit + new hash), not a background
+    // mutation. The built-in suffix list in VlessImporter covers the services that
+    // matter most if this snapshot ages, so freezing it costs little.
+    private const val SOURCE_COMMIT = "e89e5a8957989faefadd37df303f44b669716d52"
     private const val SOURCE_URL =
-        "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Russia/outside-raw.lst"
+        "https://raw.githubusercontent.com/itdoginfo/allow-domains/$SOURCE_COMMIT/Russia/outside-raw.lst"
+    private const val SOURCE_SHA256 =
+        "1eea61579a34f125cc079f20c55398199ba407efcc3ee87023bee5e4a9ca2671"
     private const val CONNECT_TIMEOUT_MS = 3_000
     private const val READ_TIMEOUT_MS = 3_000
+    private const val OVERALL_TIMEOUT_MS = 8_000
+    private const val MAX_REDIRECTS = 5
     private const val MAX_RESPONSE_BYTES = 256 * 1024
     private const val MAX_DOMAINS = 4_096
 
@@ -43,7 +57,7 @@ object RuDirectDomainUpdater {
     private val domainLabel = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
     /**
-     * Revalidates the source with ETag when a refresh is due; failures preserve the last good set.
+     * Fetches the pinned snapshot when a refresh is due; failures preserve the last good set.
      *
      * @return the number of domains only when the cached routing list changed; otherwise `null`.
      */
@@ -61,58 +75,99 @@ object RuDirectDomainUpdater {
         // unreachable source is retried once per window instead of taxing every connect. A
         // completed attempt of any outcome — 200, 304, or failure — starts a fresh window.
         Settings.tarnRuDirectRemoteDomainsLastRefresh = now
-        val connection = try {
-            URL(SOURCE_URL).openConnection() as? HttpsURLConnection
-        } catch (e: Exception) {
-            Log.w(TAG, "create Russian-services update request failed; using cached list", e)
-            null
-        } ?: return null
-
+        // The fetch happens before the VPN starts, so it cannot use HTTPClient's
+        // tunneled path; it carries the same protections by hand instead: HTTPS only,
+        // manual redirects with an overall deadline, a byte cap, and — the part TLS
+        // cannot give — a SHA-256 pin on the exact pinned-commit content. A response
+        // whose hash differs is rejected whole and the cached list survives.
+        val deadlineNanos = System.nanoTime() + OVERALL_TIMEOUT_MS * 1_000_000L
         try {
-            connection.requestMethod = "GET"
-            connection.connectTimeout = CONNECT_TIMEOUT_MS
-            connection.readTimeout = READ_TIMEOUT_MS
-            connection.useCaches = false
-            connection.setRequestProperty("Accept", "text/plain")
-            connection.setRequestProperty("Cache-Control", "no-cache")
-            Settings.tarnRuDirectRemoteDomainsEtag
-                .takeIf { it.isNotBlank() }
-                ?.let { connection.setRequestProperty("If-None-Match", it) }
-
-            when (connection.responseCode) {
-                HttpURLConnection.HTTP_NOT_MODIFIED -> {
-                    Settings.tarnRuDirectRemoteDomainsLastSuccess = now
-                    Log.d(TAG, "Russian-services list is unchanged")
+            var target = URL(SOURCE_URL)
+            var redirects = 0
+            while (true) {
+                val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0) {
+                    Log.w(TAG, "Russian-services update timed out; using cached list")
+                    return null
                 }
-
-                HttpURLConnection.HTTP_OK -> {
-                    val domains = parseDomainList(readResponse(connection))
-                    if (domains == null) {
-                        Log.w(TAG, "rejected invalid Russian-services list; using cached list")
-                        return null
-                    }
-                    val changed = Settings.tarnRuDirectRemoteDomains != domains
-                    if (changed) {
-                        Settings.tarnRuDirectRemoteDomains = domains
-                    }
-                    Settings.tarnRuDirectRemoteDomainsEtag = connection.getHeaderField("ETag") ?: ""
-                    Settings.tarnRuDirectRemoteDomainsLastSuccess = now
-                    if (changed) {
-                        Log.i(TAG, "updated Russian-services list: ${domains.size} domains")
-                        return domains.size
-                    }
-                    Log.d(TAG, "Russian-services list content is unchanged")
+                val connection = target.openConnection() as? HttpsURLConnection
+                if (connection == null) {
+                    Log.w(TAG, "Russian-services update is not HTTPS; using cached list")
+                    return null
                 }
+                try {
+                    connection.requestMethod = "GET"
+                    connection.connectTimeout = minOf(CONNECT_TIMEOUT_MS.toLong(), remainingMs).toInt()
+                    connection.readTimeout = minOf(READ_TIMEOUT_MS.toLong(), remainingMs).toInt()
+                    connection.useCaches = false
+                    connection.instanceFollowRedirects = false
+                    connection.setRequestProperty("Accept", "text/plain")
+                    connection.setRequestProperty("Cache-Control", "no-cache")
 
-                else -> Log.w(TAG, "Russian-services update returned HTTP ${connection.responseCode}; using cached list")
+                    when (connection.responseCode) {
+                        HttpURLConnection.HTTP_OK -> {
+                            val body = readResponse(connection, deadlineNanos)
+                            if (!sha256Hex(body).equals(SOURCE_SHA256, ignoreCase = true)) {
+                                Log.w(TAG, "Russian-services list hash mismatch; using cached list")
+                                return null
+                            }
+                            val domains = parseDomainList(body.toString(Charsets.UTF_8))
+                            if (domains == null) {
+                                Log.w(TAG, "rejected invalid Russian-services list; using cached list")
+                                return null
+                            }
+                            val changed = Settings.tarnRuDirectRemoteDomains != domains
+                            if (changed) {
+                                Settings.tarnRuDirectRemoteDomains = domains
+                            }
+                            Settings.tarnRuDirectRemoteDomainsLastSuccess = now
+                            if (changed) {
+                                Log.i(TAG, "updated Russian-services list: ${domains.size} domains")
+                                return domains.size
+                            }
+                            Log.d(TAG, "Russian-services list content is unchanged")
+                            return null
+                        }
+
+                        HttpURLConnection.HTTP_MOVED_PERM,
+                        HttpURLConnection.HTTP_MOVED_TEMP,
+                        HttpURLConnection.HTTP_SEE_OTHER,
+                        307,
+                        308,
+                        -> {
+                            if (++redirects > MAX_REDIRECTS) {
+                                Log.w(TAG, "Russian-services update redirect loop; using cached list")
+                                return null
+                            }
+                            val location = connection.getHeaderField("Location")
+                            val next = location?.let { URL(target, it) }
+                            if (next == null || !next.protocol.equals("https", ignoreCase = true)) {
+                                Log.w(TAG, "Russian-services update insecure redirect; using cached list")
+                                return null
+                            }
+                            target = next
+                        }
+
+                        else -> {
+                            Log.w(
+                                TAG,
+                                "Russian-services update returned HTTP ${connection.responseCode}; using cached list",
+                            )
+                            return null
+                        }
+                    }
+                } finally {
+                    connection.disconnect()
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Russian-services update failed; using cached list", e)
-        } finally {
-            connection.disconnect()
+            return null
         }
-        return null
     }
+
+    internal fun sha256Hex(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes)
+        .joinToString("") { "%02x".format(it) }
 
     /** Exposed for regression tests; an old install has no success timestamp yet. */
     internal fun refreshIntervalMs(lastAttempt: Long, lastSuccess: Long): Long = if (lastSuccess > 0L && lastSuccess >= lastAttempt) {
@@ -121,7 +176,7 @@ object RuDirectDomainUpdater {
         FAILURE_RETRY_INTERVAL_MS
     }
 
-    private fun readResponse(connection: HttpsURLConnection): String {
+    private fun readResponse(connection: HttpsURLConnection, deadlineNanos: Long): ByteArray {
         // contentLength, not contentLengthLong: the latter is API 24 and this app ships to 23,
         // where it is a NoSuchMethodError rather than a compile error. The Int cannot overflow
         // anything that matters here — a body past 2GB reports -1, which the streaming cap below
@@ -132,13 +187,14 @@ object RuDirectDomainUpdater {
         connection.inputStream.use { input ->
             val buffer = ByteArray(8 * 1024)
             while (true) {
+                require(System.nanoTime() < deadlineNanos) { "Russian-services list timed out" }
                 val count = input.read(buffer)
                 if (count < 0) break
                 require(body.size() + count <= MAX_RESPONSE_BYTES) { "Russian-services list is too large" }
                 body.write(buffer, 0, count)
             }
         }
-        return body.toString(Charsets.UTF_8.name())
+        return body.toByteArray()
     }
 
     /**

@@ -64,24 +64,82 @@ object ConfigRedaction {
         return root.toString(2)
     }
 
+    /**
+     * Best-effort owner-only permissions (0600 files / 0700 directories). Report
+     * directories can live on app-external storage where POSIX modes are emulated
+     * or ignored; every call is guarded so a filesystem that refuses chmod never
+     * breaks report handling — the redaction above is the load-bearing control,
+     * this is defense in depth for the window before the next app start.
+     */
+    fun restrictPermissions(file: File, directory: Boolean = false) {
+        runCatching {
+            file.setReadable(false, false)
+            file.setWritable(false, false)
+            if (!directory) file.setExecutable(false, false)
+            file.setReadable(true, true)
+            file.setWritable(true, true)
+            if (directory) file.setExecutable(true, true)
+        }
+    }
+
+    /**
+     * Credential-shaped patterns that can appear in free-form log text (core logs,
+     * exception messages): assignments, bearer tokens, URL userinfo and sensitive
+     * query parameters. Applied to log/metadata files in a report; idempotent.
+     */
+    fun redactLogText(text: String): String {
+        var result = text
+        result = Regex("(?i)(authorization\\s*[:=]\\s*)(?:bearer\\s+)?\\S+")
+            .replace(result) { "${it.groupValues[1]}redacted" }
+        result = Regex("(?i)(bearer\\s+)\\S+")
+            .replace(result) { "${it.groupValues[1]}redacted" }
+        result = Regex(
+            "(?i)\\b(password|passwd|pwd|token|secret|api[_-]?key|uuid|psk|private[_-]?key)(\\s*[:=]\\s*)(\"[^\"]*\"|'[^']*'|[^\\s&]+)",
+        ).replace(result) { "${it.groupValues[1]}${it.groupValues[2]}redacted" }
+        result = Regex("(?i)([?&](?:token|password|passwd|api[_-]?key|secret|auth)=)[^&\\s\"']+")
+            .replace(result) { "${it.groupValues[1]}redacted" }
+        result = Regex("(?i)(https?://)[^/\\s:@\"']+:[^/\\s@\"']+@")
+            .replace(result) { "${it.groupValues[1]}redacted@" }
+        return result
+    }
+
     /** Writes only the redacted JSON; callers must never copy the raw config first. */
     fun writeRedactedConfig(reportDir: File, json: String) {
         val redacted = redactConfig(json)
-        File(reportDir, "configuration.json").writeText(redacted)
-        File(reportDir, MARKER_FILE_NAME).createNewFile()
+        val target = File(reportDir, "configuration.json")
+        target.writeText(redacted)
+        restrictPermissions(target)
+        val marker = File(reportDir, MARKER_FILE_NAME)
+        marker.createNewFile()
+        restrictPermissions(marker)
+        restrictPermissions(reportDir, directory = true)
     }
 
     fun redactReport(reportDir: File) {
         val config = File(reportDir, "configuration.json")
-        if (!config.isFile) return
         val marker = File(reportDir, MARKER_FILE_NAME)
-        if (marker.exists()) return
-        runCatching {
-            writeRedactedConfig(reportDir, config.readText())
-        }.onFailure {
-            // A malformed snapshot must not survive merely because it could not be parsed.
-            config.delete()
+        if (config.isFile && !marker.exists()) {
+            runCatching {
+                writeRedactedConfig(reportDir, config.readText())
+            }.onFailure {
+                // A malformed snapshot must not survive merely because it could not be parsed.
+                config.delete()
+            }
         }
+        // Logs and metadata were never passed through the JSON redactor, and a
+        // marker from an older run says nothing about them: scrub them on every
+        // pass (the patterns are idempotent) and tighten modes on the whole dir.
+        for (name in listOf("go.log", "jvm.log", "metadata.json")) {
+            val logFile = File(reportDir, name)
+            if (!logFile.isFile) continue
+            runCatching {
+                val original = logFile.readText()
+                val redacted = redactLogText(original)
+                if (redacted != original) logFile.writeText(redacted)
+            }
+            restrictPermissions(logFile)
+        }
+        restrictPermissions(reportDir, directory = true)
     }
 
     /** Covers reports written by the core itself, which never pass through the app. */

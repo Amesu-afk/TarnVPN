@@ -34,6 +34,18 @@ class RuDirectDomainUpdaterTest {
     }
 
     @Test
+    fun `sha256 helper matches the known empty-input digest`() {
+        assertEquals(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            RuDirectDomainUpdater.sha256Hex(ByteArray(0)),
+        )
+        assertEquals(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            RuDirectDomainUpdater.sha256Hex("abc".toByteArray(Charsets.UTF_8)),
+        )
+    }
+
+    @Test
     fun `retries a failed fetch sooner than a successful validation`() {
         val successInterval = RuDirectDomainUpdater.refreshIntervalMs(lastAttempt = 100L, lastSuccess = 100L)
         val failureInterval = RuDirectDomainUpdater.refreshIntervalMs(lastAttempt = 100L, lastSuccess = 0L)

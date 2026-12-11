@@ -46,7 +46,24 @@ object ClientConfigSanitizer {
                     ?: throw IllegalArgumentException("dns.optimistic must be an object")
                 replaceKey(optimistic, "timeout", "1h")
             }
+            // Note: dns.final=local is NOT rejected here — the managed generator emits
+            // it when the user explicitly turns DNS protection off in settings, which
+            // is informed consent, unlike a raw profile silently choosing it.
         }
+        canonicalizeKey(config, "route")?.let {
+            val route = config.optJSONObject(it)
+                ?: throw IllegalArgumentException("route must be an object")
+            // A raw/remote profile whose default route is direct would show
+            // "Connected" while every byte bypasses the tunnel. The managed
+            // generator never emits this (its final is the proxy/tag).
+            if (stringValue(route, "final").equals("direct", ignoreCase = true)) {
+                throw IllegalArgumentException("route.final=direct is not allowed in client profiles")
+            }
+            // Hostname endpoints must resolve via the detected interface, not the
+            // system resolver, or the endpoint hostname leaks before connect.
+            replaceKey(route, "auto_detect_interface", true)
+        }
+        stripInsecureKeys(config)
         canonicalizeKey(config, "inbounds")?.let {
             val inbounds = config.optJSONArray(it)
                 ?: throw IllegalArgumentException("inbounds must be an array")
@@ -89,6 +106,57 @@ object ClientConfigSanitizer {
         }
         if (!hasIpv4 || !hasIpv6) {
             throw IllegalArgumentException("TUN inbound must include both IPv4 and IPv6 addresses")
+        }
+        // Package capture narrowing is the app's per-app setting, applied at the
+        // Android VpnService layer — a config must not quietly exempt packages
+        // from capture (or force-include ones the user excluded).
+        removeKey(inbound, "include_package")
+        removeKey(inbound, "exclude_package")
+        // route_exclude_address is legitimate for single proxy-endpoint addresses
+        // (the managed generator emits exactly those) but a broad range turns the
+        // TUN into a sieve: reject anything wider than a /8.
+        singleKey(inbound, "route_exclude_address")?.let { key ->
+            val excludes = inbound.optJSONArray(key)
+                ?: throw IllegalArgumentException("route_exclude_address must be an array")
+            for (index in 0 until excludes.length()) {
+                val entry = excludes.optString(index)
+                val prefixLen = entry.substringAfter('/', "").toIntOrNull()
+                if (entry == "0.0.0.0/0" || entry == "::/0" || (prefixLen != null && prefixLen < 8)) {
+                    throw IllegalArgumentException(
+                        "route_exclude_address entry '$entry' is too broad for a client profile",
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Removes TLS verification opt-outs (`tls.insecure`, OpenConnect
+     * `allow_insecure_crypto`) wherever they appear. A full-JSON profile is
+     * third-party input just like a share link; honoring its request to skip
+     * certificate validation would let a hostile provider MITM the tunnel.
+     * Endpoints with valid certificates are unaffected.
+     */
+    private fun stripInsecureKeys(node: Any?) {
+        when (node) {
+            is JSONObject -> {
+                val keys = node.keys().asSequence().toList()
+                for (key in keys) {
+                    if (key.equals("insecure", ignoreCase = true) ||
+                        key.equals("allow_insecure_crypto", ignoreCase = true)
+                    ) {
+                        node.remove(key)
+                    } else {
+                        stripInsecureKeys(node.opt(key))
+                    }
+                }
+            }
+
+            is JSONArray -> {
+                for (index in 0 until node.length()) {
+                    stripInsecureKeys(node.opt(index))
+                }
+            }
         }
     }
 
@@ -140,5 +208,9 @@ object ClientConfigSanitizer {
     private fun replaceKey(obj: JSONObject, name: String, value: Any) {
         obj.keys().asSequence().filter { it.equals(name, ignoreCase = true) }.toList().forEach(obj::remove)
         obj.put(name, value)
+    }
+
+    private fun removeKey(obj: JSONObject, name: String) {
+        obj.keys().asSequence().filter { it.equals(name, ignoreCase = true) }.toList().forEach(obj::remove)
     }
 }

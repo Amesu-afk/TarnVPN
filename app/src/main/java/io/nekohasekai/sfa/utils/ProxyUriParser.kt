@@ -354,9 +354,12 @@ object ProxyUriParser {
     private fun quicTls(q: Map<String, String>, host: String): JSONObject = JSONObject().apply {
         put("enabled", true)
         put("server_name", queryValue(q, "sni", "peer") ?: host)
-        if (isTruthy(queryValue(q, "insecure", "allowInsecure", "allow_insecure"))) {
-            put("insecure", true)
-        }
+        // Deliberately NOT carrying `insecure`/`allowInsecure` from the link: a share
+        // link or subscription is third-party input, and honoring its request to skip
+        // certificate validation turns a hostile provider into a silent MITM. Servers
+        // with valid certificates are unaffected; self-signed-only endpoints will fail
+        // TLS verification instead of connecting unverified. Legacy stored profiles
+        // keep their flag but stay visibly badged in the server list.
         alpnArray(queryValue(q, "alpn"))?.let { put("alpn", it) }
     }
 
@@ -381,7 +384,7 @@ object ProxyUriParser {
         val tls = JSONObject().apply {
             put("enabled", true)
             put("server_name", queryValue(q, "sni", "host") ?: host)
-            if (isTruthy(queryValue(q, "allowInsecure", "allow_insecure", "insecure"))) put("insecure", true)
+            // `insecure`/`allowInsecure` from the link is intentionally dropped — see quicTls.
             alpnArray(queryValue(q, "alpn"))?.let { put("alpn", it) }
             // uTLS fingerprints the ClientHello; a fingerprint the core does not know (Xray's
             // "unsafe", a provider typo) must not fail the whole profile with "unknown uTLS
@@ -632,8 +635,6 @@ object ProxyUriParser {
         if (values.isEmpty()) return null
         return JSONArray().apply { values.forEach(::put) }
     }
-
-    private fun isTruthy(value: String?): Boolean = booleanValue(value) == true
 
     private fun decodeBase64(raw: String): String? {
         if (raw.isBlank()) return null

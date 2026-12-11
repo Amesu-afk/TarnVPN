@@ -52,7 +52,10 @@ interface PlatformInterfaceWrapper : PlatformInterface {
         error("invalid argument")
     }
 
-    override fun useProcFS(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+    // useProcFS was removed from the libbox PlatformInterface in the 1.14.9-line
+    // core; process-owner discovery is decided core-side now.
+
+    override fun underAppStore(): Boolean = false
 
     @RequiresApi(Build.VERSION_CODES.Q)
     override fun findConnectionOwner(

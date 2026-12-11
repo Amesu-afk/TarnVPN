@@ -116,4 +116,74 @@ class ClientConfigSanitizerTest {
             ClientConfigSanitizer.sanitize(emptyCredentials.toString())
         }
     }
+
+    @Test
+    fun `raw route final direct and broad TUN exclusions are rejected`() {
+        val directFinal = JSONObject().apply {
+            put("inbounds", JSONArray().put(safeTun()))
+            put("route", JSONObject().put("final", "direct"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ClientConfigSanitizer.sanitize(directFinal.toString())
+        }
+
+        val broadExclude = JSONObject().apply {
+            put("inbounds", JSONArray().put(safeTun().put("route_exclude_address", JSONArray().put("10.0.0.0/0"))))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ClientConfigSanitizer.sanitize(broadExclude.toString())
+        }
+
+        val defaultRouteExclude = JSONObject().apply {
+            put("inbounds", JSONArray().put(safeTun().put("route_exclude_address", JSONArray().put("::/0"))))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ClientConfigSanitizer.sanitize(defaultRouteExclude.toString())
+        }
+    }
+
+    @Test
+    fun `narrow endpoint exclusions pass and package capture narrowing is stripped`() {
+        val config = JSONObject().apply {
+            put(
+                "inbounds",
+                JSONArray().put(
+                    safeTun()
+                        .put("route_exclude_address", JSONArray().put("203.0.113.7/32").put("2001:db8::1/128"))
+                        .put("exclude_package", JSONArray().put("com.example.bank"))
+                        .put("include_package", JSONArray().put("com.example.only")),
+                ),
+            )
+            put("route", JSONObject().put("final", "proxy").put("auto_detect_interface", false))
+        }
+        val sanitized = JSONObject(ClientConfigSanitizer.sanitize(config.toString()))
+        val tun = sanitized.getJSONArray("inbounds").getJSONObject(0)
+        assertEquals(2, tun.getJSONArray("route_exclude_address").length())
+        assertFalse(tun.has("exclude_package"))
+        assertFalse(tun.has("include_package"))
+        assertTrue(sanitized.getJSONObject("route").getBoolean("auto_detect_interface"))
+    }
+
+    @Test
+    fun `tls insecure opt-outs are stripped from raw configs`() {
+        val config = JSONObject().apply {
+            put(
+                "outbounds",
+                JSONArray().put(
+                    JSONObject()
+                        .put("type", "vless")
+                        .put("tls", JSONObject().put("enabled", true).put("insecure", true)),
+                ).put(
+                    JSONObject()
+                        .put("type", "openconnect")
+                        .put("allow_insecure_crypto", true),
+                ),
+            )
+        }
+        val sanitized = JSONObject(ClientConfigSanitizer.sanitize(config.toString()))
+        val outbounds = sanitized.getJSONArray("outbounds")
+        assertFalse(outbounds.getJSONObject(0).getJSONObject("tls").has("insecure"))
+        assertFalse(outbounds.getJSONObject(1).has("allow_insecure_crypto"))
+        assertEquals("vless", outbounds.getJSONObject(0).getString("type"))
+    }
 }

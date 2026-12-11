@@ -136,6 +136,39 @@ class ConfigRedactionTest {
     }
 
     @Test
+    fun `log text credentials are redacted`() {
+        val redacted = ConfigRedaction.redactLogText(
+            """
+            INFO outbound password=hunter2 token: live-token
+            Authorization: Bearer secret-token-value
+            GET https://user:pass@example.com/path?token=live-token&ok=1
+            uuid=12345678-1234-1234-1234-123456789abc connected
+            """.trimIndent(),
+        )
+        assertFalse(redacted.contains("hunter2"))
+        assertFalse(redacted.contains("live-token"))
+        assertFalse(redacted.contains("secret-token-value"))
+        assertFalse(redacted.contains("user:pass"))
+        assertFalse(redacted.contains("12345678-1234-1234-1234-123456789abc"))
+        assertTrue(redacted.contains("ok=1"))
+        assertTrue(redacted.contains("connected"))
+    }
+
+    @Test
+    fun `go log in a report is scrubbed even when the config was already redacted`() {
+        val reportDir = temporaryFolder.newFolder("report")
+        ConfigRedaction.writeRedactedConfig(reportDir, """{"outbounds":[{"uuid":"live-secret"}]}""")
+        File(reportDir, "go.log").writeText("dial password=hunter2 via example.com")
+
+        ConfigRedaction.redactReport(reportDir)
+
+        val log = File(reportDir, "go.log").readText()
+        assertFalse(log.contains("hunter2"))
+        assertTrue(log.contains("example.com"))
+        assertFalse(File(reportDir, "configuration.json").readText().contains("live-secret"))
+    }
+
+    @Test
     fun `invalid JSON never falls back to writing a raw configuration`() {
         val reportDir = temporaryFolder.newFolder("report")
         val raw = """{"uuid":"live-secret""""

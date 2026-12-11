@@ -53,5 +53,9 @@ class DefaultNetworkMonitorTest {
 
     private class RecordingListener : InterfaceUpdateListener {
         override fun updateDefaultInterface(interfaceName: String?, interfaceIndex: Int, clear: Boolean, reset: Boolean) = Unit
+
+        // Added to the libbox InterfaceUpdateListener in the 1.14.9-line core;
+        // the monitor only ever calls updateDefaultInterface, this is a stub.
+        override fun updateNetworkPath(networkPath: String?) = Unit
     }
 }

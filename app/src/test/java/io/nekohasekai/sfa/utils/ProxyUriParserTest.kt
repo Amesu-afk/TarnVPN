@@ -298,10 +298,12 @@ class ProxyUriParserTest {
     }
 
     @Test
-    fun `carries the insecure flag through`() {
+    fun `insecure flag from a share link is stripped`() {
+        // A share link is third-party input: honoring its request to skip TLS
+        // verification would let a hostile provider MITM the tunnel silently.
         val tls = parse("vless://uuid@example.com:443?security=tls&allowInsecure=1")
             .getJSONObject("tls")
-        assertTrue(tls.optBoolean("insecure"))
+        assertFalse(tls.has("insecure"))
     }
 
     @Test
