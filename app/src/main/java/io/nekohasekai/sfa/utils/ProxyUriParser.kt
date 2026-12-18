@@ -19,7 +19,13 @@ import java.math.BigDecimal
  */
 object ProxyUriParser {
 
-    data class ParsedOutbound(val tag: String, val json: JSONObject, val sourceUri: String)
+    data class ParsedOutbound(
+        val tag: String,
+        val json: JSONObject,
+        val sourceUri: String,
+        /** Outbounds this server dials through (`detour`), nearest first. */
+        val detours: List<JSONObject> = emptyList(),
+    )
 
     private val SCHEMES = setOf("vless", "trojan", "ss", "vmess", "hysteria2", "hy2", "tuic", "anytls", "olcrtc")
     private val RESERVED_TAGS = setOf("direct", "proxy", "block", "dns")

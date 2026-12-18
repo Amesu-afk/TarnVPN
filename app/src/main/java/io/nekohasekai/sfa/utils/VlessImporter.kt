@@ -62,8 +62,13 @@ object VlessImporter {
      *     sent direct, so a detector cannot obtain any IP through an explicit VPN bind.
      * 19 — DNS owner guards, non-persistent DNS cache, raw-profile sanitization and
      *     preservation of user routing rules are enforced.
+     * 20 — the direct and phone-resolve route rules are scoped to the TUN inbound, so the
+     *     app's own requests through the loopback app-proxy inbound can never be sent direct
+     *     (or resolved off-tunnel) through a direct-list / YouTube domain; with forced tunnel
+     *     DNS the phone-resolve rule names the tunneled `doh` server instead of falling back
+     *     to the off-tunnel bootstrap resolver.
      */
-    const val CONFIG_GENERATION = 19
+    const val CONFIG_GENERATION = 20
 
     private data class ConnectionConfigSettings(
         val dnsOption: DnsOption,
@@ -122,7 +127,8 @@ object VlessImporter {
      */
     fun isSupported(input: String): Boolean {
         val t = input.trim()
-        return isVlessUri(t) || isHttpsUrl(t) || AwgConfParser.isAwgInput(t)
+        return isVlessUri(t) || isHttpsUrl(t) || AwgConfParser.isAwgInput(t) ||
+            SingBoxConfigParser.looksLikeConfig(t)
     }
 
     /**
@@ -217,7 +223,10 @@ object VlessImporter {
      */
     fun rebuildConfig(sourceUri: String): String? = runCatching {
         val settings = currentConnectionConfigSettings()
-        if (AwgConfParser.isAwgInput(sourceUri)) {
+        if (SingBoxConfigParser.isSource(sourceUri)) {
+            val parsed = checkNotNull(SingBoxConfigParser.parseSource(sourceUri))
+            buildConfig(listOf(parsed), settings)
+        } else if (AwgConfParser.isAwgInput(sourceUri)) {
             buildConfig(AwgConfParser.parse(sourceUri), settings)
         } else {
             buildConfig(listOf(ProxyUriParser.parse(sourceUri, settings.fragmentEnabled)), settings)
@@ -276,6 +285,20 @@ object VlessImporter {
         require(body.length <= MAX_SUBSCRIPTION_CHARS) {
             "Subscription is too large (max $MAX_SUBSCRIPTION_CHARS characters)"
         }
+        if (SingBoxConfigParser.looksLikeConfig(body)) {
+            val config = SingBoxConfigParser.parse(body)
+            if (config.servers.isNotEmpty()) {
+                val servers = config.servers.take(MAX_SUBSCRIPTION_SERVERS)
+                return ParsedServerBatch(
+                    servers = servers,
+                    totalEntries = config.servers.size,
+                    issues = config.issues.map { ImportIssue(it.source, it.reason) },
+                    isSubscription = true,
+                    truncatedCount = maxOf(0, config.servers.size - servers.size),
+                )
+            }
+            throw UnsupportedSubscriptionFormatException()
+        }
         val allEntries = expandSubscriptionBody(body)
         // Parse first, then cap the successfully parsed unique servers. Capping raw entries
         // let 128 duplicates (or 128 broken lines) crowd out real servers further down the
@@ -306,9 +329,6 @@ object VlessImporter {
         val parsedServers = parsedByKey.values.toList()
         val truncatedCount = maxOf(0, parsedServers.size - MAX_SUBSCRIPTION_SERVERS)
         val servers = parsedServers.take(MAX_SUBSCRIPTION_SERVERS)
-        if (servers.isEmpty() && SubscriptionFetcher.isSingBoxConfig(body)) {
-            throw UnsupportedSubscriptionFormatException()
-        }
         if (servers.isEmpty()) {
             throw IllegalArgumentException(
                 "Subscription contained no server links we could read. " +
@@ -390,6 +410,7 @@ object VlessImporter {
 
         route?.let {
             val existingRules = route.optJSONArray("rules") ?: JSONArray()
+            val tunnelDns = usesTunnelDns(dnsRoute, dnsProtection, routeFinal)
             route.put(
                 "rules",
                 rebuildRouteRules(
@@ -397,9 +418,10 @@ object VlessImporter {
                     oldDohServer = oldDohServer,
                     dnsOption = option,
                     blockQuic = blockQuic,
-                    routeDnsDirect = shouldRouteDnsDirect(dnsRoute, dnsProtection, routeFinal),
+                    routeDnsDirect = !tunnelDns,
                     sendHostname = sendHostname,
                     directSuffixes = directSuffixes,
+                    phoneResolveServer = phoneResolveServer(tunnelDns, dnsRoute),
                 ),
             )
             route.put(
@@ -879,6 +901,23 @@ object VlessImporter {
         outbound.put("tcp_keep_alive_interval", KEEP_ALIVE_INTERVAL)
     }
 
+    /**
+     * Applies the per-outbound connection policy both at generation time and during repatch,
+     * including outbounds a server dials through (`detour`). `direct` and WireGuard endpoints
+     * are deliberately left settings-less.
+     */
+    private fun applyOutboundPolicy(outbound: JSONObject, settings: ConnectionConfigSettings) {
+        outbound.optJSONObject("tls")?.let {
+            ProxyUriParser.applyFragment(it, settings.fragmentEnabled, settings.recordFragment)
+            applyTlsFingerprint(it, settings.tlsFingerprint)
+        }
+        if (outbound.optString("type") in SERVER_OUTBOUND_TYPES && outbound.optString("type") != "wireguard") {
+            applyKeepAlive(outbound)
+        }
+        applyMultiplex(outbound)
+        applyXhttpPool(outbound)
+    }
+
     private const val KEEP_ALIVE_IDLE = "90s"
     private const val KEEP_ALIVE_INTERVAL = "45s"
 
@@ -975,12 +1014,19 @@ object VlessImporter {
         }
     }
 
-    /** The outbound types [ProxyUriParser] can emit for a server — everything except `direct`. */
+    /** The outbound types the importer can emit for a server — everything except `direct`. */
     private val SERVER_OUTBOUND_TYPES =
-        setOf("vless", "trojan", "shadowsocks", "vmess", "hysteria2", "tuic", "anytls", "socks", "wireguard")
+        setOf("vless", "trojan", "shadowsocks", "vmess", "hysteria2", "tuic", "anytls", "socks", "http", "masque", "wireguard")
 
-    /** Sends [directSuffixes] out the real interface instead of through the proxy. */
+    private const val TUN_INBOUND_TAG = "tun-in"
+
+    /**
+     * Sends [directSuffixes] out the real interface instead of through the proxy. Scoped to
+     * the TUN inbound: traffic on the app-proxy loopback listener is the app's own traffic
+     * and must stay on the proxy, even when its destination is on the direct list.
+     */
     private fun directRule(suffixes: List<String>): JSONObject = JSONObject()
+        .put("inbound", JSONArray().put(TUN_INBOUND_TAG))
         .put("domain_suffix", JSONArray().apply { suffixes.forEach(::put) })
         .put("outbound", "direct")
 
@@ -1299,12 +1345,6 @@ object VlessImporter {
         return route != Settings.DNS_ROUTE_DIRECT
     }
 
-    private fun shouldRouteDnsDirect(
-        route: String,
-        protectionEnabled: Boolean,
-        routeFinal: String,
-    ): Boolean = !usesTunnelDns(route, protectionEnabled, routeFinal)
-
     private fun normalizeTunMtu(mtu: Int): Int = mtu.takeIf(Settings.TARN_TUN_MTU_VALUES::contains) ?: 0
 
     private fun normalizeTunStack(stack: String): String = stack.takeIf(Settings.TARN_TUN_STACK_VALUES::contains) ?: Settings.TUN_STACK_GVISOR
@@ -1453,25 +1493,48 @@ object VlessImporter {
      * again) — a non-issue here since none are private, but it means the LAN-by-name caveat of
      * overriding the destination applies only to the un-exempt majority.
      */
-    private fun phoneResolveRule(): JSONObject = JSONObject()
+    private fun phoneResolveRule(server: String? = null): JSONObject = JSONObject()
+        .put("inbound", JSONArray().put(TUN_INBOUND_TAG))
         .put("domain_suffix", JSONArray().apply { PHONE_RESOLVE_SUFFIXES.forEach(::put) })
         .put("action", "resolve")
         .put("timeout", "3s")
+        .apply { if (server != null) put("server", server) }
+
+    /**
+     * With DNS forced through the proxy, phone-resolving the YouTube hosts must use the tunneled
+     * `doh` server too. Otherwise the rule's empty server falls back to the off-tunnel
+     * `default_domain_resolver` (`bootstrap`) and leaks those lookups from the real IP even
+     * though the user explicitly asked for no DNS off the tunnel. Auto keeps the bootstrap
+     * behaviour because the phone's own region answer and cache are what it is after.
+     */
+    private fun phoneResolveServer(tunnelDns: Boolean, dnsRoute: String): String? = if (tunnelDns && dnsRoute == Settings.DNS_ROUTE_TUNNEL) "doh" else null
 
     /**
      * Strips any generated address-selection rule so repatch re-emits it fresh: the current
      * phone-resolve rule, plus artifacts of earlier builds (a bare global `resolve`, and a
      * `domain_suffix`+`outbound` hostname rule). Generated configs are the only source of a
-     * `domain_suffix` rule or a `resolve` action, so matching on either is safe.
+     * `domain_suffix` rule or a `resolve` action, so matching on either is safe. Both the old
+     * unscoped shape and the current TUN-scoped shape are recognised, so a profile patched in
+     * place migrates to the scoped rules too.
      */
+    private fun isTunScopedRule(rule: JSONObject): Boolean {
+        val inbound = rule.optJSONArray("inbound") ?: return false
+        return inbound.length() == 1 && inbound.optString(0) == TUN_INBOUND_TAG
+    }
+
     private fun isGeneratedDestinationRule(rule: JSONObject, generatedDirectSuffixes: Set<String>): Boolean {
         val suffixes = rule.optJSONArray("domain_suffix")?.let { array ->
             (0 until array.length()).map(array::optString).toSet()
         }.orEmpty()
+        val tunScopeKeys = if (isTunScopedRule(rule)) 1 else 0
+        val hasServer = rule.has("server")
         return when {
-            rule.optString("action") == "resolve" && rule.length() == 3 &&
-                rule.optString("timeout") == "3s" && suffixes == PHONE_RESOLVE_SUFFIXES.toSet() -> true
-            rule.length() == 2 && rule.optString("outbound") == "direct" &&
+            rule.optString("action") == "resolve" &&
+                rule.optString("timeout") == "3s" &&
+                suffixes == PHONE_RESOLVE_SUFFIXES.toSet() &&
+                (!hasServer || rule.optString("server") == "doh") &&
+                rule.length() == 3 + tunScopeKeys + (if (hasServer) 1 else 0) -> true
+            rule.length() == 2 + tunScopeKeys && rule.optString("outbound") == "direct" &&
                 suffixes.isNotEmpty() && suffixes == generatedDirectSuffixes -> true
             else -> false
         }
@@ -1503,6 +1566,7 @@ object VlessImporter {
         routeDnsDirect: Boolean,
         sendHostname: Boolean,
         directSuffixes: List<String>,
+        phoneResolveServer: String? = null,
     ): JSONArray {
         val retained = mutableListOf<JSONObject>()
         var sniffEmitted = false
@@ -1545,7 +1609,7 @@ object VlessImporter {
             // destination is already an address the phone resolved, so there is nothing to carve
             // back out. Sends everything to the server as a name except YouTube, which is
             // resolved here to a v4 address.
-            if (sendHostname) add(phoneResolveRule())
+            if (sendHostname) add(phoneResolveRule(phoneResolveServer))
         }
         val insertAt = retained.indexOfFirst { it.optBoolean("ip_is_private") }.let {
             if (it >= 0) it else retained.size
@@ -1608,17 +1672,21 @@ object VlessImporter {
             }
             prefixes += "$value/32"
         }
-        servers.forEach { server ->
-            if (server.json.optString("type") == "wireguard") {
-                val peers = server.json.optJSONArray("peers")
+        fun addOutboundHost(outbound: JSONObject) {
+            if (outbound.optString("type") == "wireguard") {
+                val peers = outbound.optJSONArray("peers")
                 if (peers != null) {
                     for (i in 0 until peers.length()) {
                         add(peers.optJSONObject(i)?.optString("address"))
                     }
                 }
             } else {
-                add(server.json.optString("server"))
+                add(outbound.optString("server"))
             }
+        }
+        servers.forEach { server ->
+            addOutboundHost(server.json)
+            server.detours.forEach(::addOutboundHost)
         }
         return prefixes.toList()
     }
@@ -1742,14 +1810,16 @@ object VlessImporter {
                 endpointsArr.put(server.json)
                 return@forEach
             }
-            server.json.optJSONObject("tls")?.let {
-                ProxyUriParser.applyFragment(it, settings.fragmentEnabled, settings.recordFragment)
-                applyTlsFingerprint(it, settings.tlsFingerprint)
-            }
-            applyKeepAlive(server.json)
-            applyMultiplex(server.json)
-            applyXhttpPool(server.json)
+            applyOutboundPolicy(server.json, settings)
             outboundsArr.put(server.json)
+            server.detours.forEach { detour ->
+                if (detour.optString("type") == "wireguard") {
+                    endpointsArr.put(detour)
+                } else {
+                    applyOutboundPolicy(detour, settings)
+                    outboundsArr.put(detour)
+                }
+            }
         }
         outboundsArr.put(
             JSONObject().apply {
@@ -1841,7 +1911,9 @@ object VlessImporter {
                             // Everything reaches the server as a name (so it resolves in its own region);
                             // YouTube is the one exception, phone-resolved to a v4 address. See
                             // phoneResolveRule() for why the exception list runs this way round.
-                            if (settings.sendHostname && !hasWireguard) put(phoneResolveRule())
+                            if (settings.sendHostname && !hasWireguard) {
+                                put(phoneResolveRule(phoneResolveServer(tunnelDns, settings.dnsRoute)))
+                            }
                             put(JSONObject().put("ip_is_private", true).put("outbound", "direct"))
                         },
                     )

@@ -100,6 +100,16 @@ private val popOut: AnimatedContentTransitionScope<*>.() -> androidx.compose.ani
 }
 
 /**
+ * The one-time Always-on/lockdown offer belongs to the VPN service only: a proxy-mode
+ * service captures no traffic and has nothing for the system to lock down.
+ */
+internal fun shouldOfferLockdownPrompt(
+    serviceStatus: Status,
+    promptShown: Boolean,
+    serviceMode: String,
+): Boolean = serviceStatus == Status.Started && !promptShown && serviceMode == ServiceMode.VPN
+
+/**
  * The TarnVPN interface: three screens over the unchanged sing-box service layer.
  *
  * Service control is delegated to [DashboardViewModel] so profile switching keeps the
@@ -345,16 +355,25 @@ fun TarnShell(
     val selectedProfileId = dashboardState.selectedProfileId
     val selectedServer = serversState.servers.firstOrNull { it.profileId == selectedProfileId }
 
-    // The profile name is a claim; the address is a fact. Look it up locally when the tunnel
-    // comes up, so the map can prefer the country the server is actually registered in. A
-    // miss or a failed DNS lookup just leaves the name-based country in place.
+    // The profile name is a claim; the address is a fact. Look it up locally so the map can
+    // prefer the country the server is actually registered in. A miss or a failed DNS lookup
+    // just leaves the name-based country in place.
+    //
+    // The lookup runs only while the tunnel is stopped (or for an IP literal, whose lookup
+    // never touches DNS): TarnVPN excludes its own package from the TUN, so a system-resolver
+    // query for a hostname while connected would leave over the real network and leak the
+    // server hostname to the local resolver. The answer is kept across the Stopped -> Started
+    // transition (and dropped when the selected host changes).
     var ipCountryCode by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(selectedProfileId, selectedServer?.host, serviceStatus == Status.Started) {
+    var ipCountryHost by remember { mutableStateOf<String?>(null) }
+    val tunnelStopped = serviceStatus == Status.Stopped
+    LaunchedEffect(selectedProfileId, selectedServer?.host, tunnelStopped) {
         val host = selectedServer?.host
-        if (serviceStatus != Status.Started || host == null) {
+        if (ipCountryHost != host) {
+            ipCountryHost = host
             ipCountryCode = null
-            return@LaunchedEffect
         }
+        if (host == null || (!tunnelStopped && !GeoIpCountry.isIpLiteral(host))) return@LaunchedEffect
         ipCountryCode = withContext(Dispatchers.IO) {
             GeoIpCountry.countryForHost(context, host)
         }
@@ -380,13 +399,10 @@ fun TarnShell(
         }
     }
 
-    // First successful connection: offer the system lockdown once. Only the normal VPN
-    // service captures traffic — in proxy mode there is nothing for the system to lock down.
+    // First successful connection: offer the system lockdown once. Only the VPN service
+    // captures traffic — in proxy mode there is nothing for the system to lock down.
     LaunchedEffect(serviceStatus) {
-        if (serviceStatus == Status.Started &&
-            !lockdownPromptShown &&
-            Settings.serviceMode == ServiceMode.NORMAL
-        ) {
+        if (shouldOfferLockdownPrompt(serviceStatus, lockdownPromptShown, Settings.serviceMode)) {
             showLockdownPrompt = true
         }
     }

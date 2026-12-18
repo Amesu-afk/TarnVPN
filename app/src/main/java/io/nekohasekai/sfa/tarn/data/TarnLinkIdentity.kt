@@ -3,6 +3,7 @@ package io.nekohasekai.sfa.tarn.data
 import io.nekohasekai.sfa.utils.AwgConfParser
 import io.nekohasekai.sfa.utils.OlcRtcUri
 import io.nekohasekai.sfa.utils.ProxyUriParser
+import io.nekohasekai.sfa.utils.SingBoxConfigParser
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -18,6 +19,7 @@ import org.json.JSONObject
 internal object TarnLinkIdentity {
 
     fun connectionKey(sourceUri: String): String {
+        SingBoxConfigParser.sourceIdentity(sourceUri)?.let { return canonicalJson(it) }
         // olcRTC materialises to the same local SOCKS outbound for every provider. Using that
         // outbound as identity therefore merged distinct rooms during subscription refresh.
         runCatching { OlcRtcUri.parse(sourceUri) }.getOrNull()?.let { profile ->

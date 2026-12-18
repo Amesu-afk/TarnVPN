@@ -66,6 +66,18 @@ class VlessImporterGeneratedConfigTest {
     }
 
     @Test
+    fun `an imported profile scopes generated destination rules to the tun`() {
+        val rules = routeRules(generated(sampleUri()))
+        fun strings(rule: JSONObject, key: String): List<String> = rule.optJSONArray(key)
+            ?.let { array -> (0 until array.length()).map(array::optString) }
+            .orEmpty()
+        val direct = rules.first { it.has("domain_suffix") && it.optString("outbound") == "direct" }
+        assertEquals(listOf("tun-in"), strings(direct, "inbound"))
+        val resolve = rules.first { it.optString("action") == "resolve" }
+        assertEquals(listOf("tun-in"), strings(resolve, "inbound"))
+    }
+
+    @Test
     fun `an imported profile runs the tun on the selected stack`() {
         val previous = Settings.tarnTunStack
         try {

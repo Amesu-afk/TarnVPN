@@ -22,10 +22,9 @@ class BootReceiver : BroadcastReceiver() {
         GlobalScope.launch(Dispatchers.IO) {
             if (Settings.startedByUser && Settings.tarnBootAutostart) {
                 CrashReportManager.refresh()
-                if (CrashReportManager.unreadCount.value > 0) {
-                    Settings.startedByUser = false
-                    return@launch
-                }
+                // Unread crash reports are diagnostics, not a reason to stay unprotected: the
+                // old gate here cleared startedByUser and skipped the restore, so one crash
+                // left every later boot without a VPN until the user opened the app by hand.
                 withContext(Dispatchers.Main) {
                     BoxService.start()
                 }

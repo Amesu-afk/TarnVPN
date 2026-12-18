@@ -39,9 +39,9 @@ import io.nekohasekai.sfa.tarn.theme.TarnMetaStyle
 /**
  * Paste-a-link dialog used to add servers from the servers screen. Deliberately narrow: it
  * accepts share links handled by [io.nekohasekai.sfa.utils.ProxyUriParser], WireGuard/
- * AmneziaWG .conf or vpn:// configs, and HTTPS subscriptions. QR and a system file picker
- * (a .conf or a links/subscription file) use the same import callback; raw JSON stays
- * behind "Advanced".
+ * AmneziaWG .conf or vpn:// configs, HTTPS subscriptions, and complete sing-box JSON configs
+ * (each proxy outbound becomes a server with its detour chain preserved). QR and a system file
+ * picker (a .conf, a links/subscription file or a JSON config) use the same import callback.
  */
 @Composable
 fun TarnImportDialog(

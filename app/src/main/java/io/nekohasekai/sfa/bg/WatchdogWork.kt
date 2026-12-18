@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.work.BackoffPolicy
@@ -17,8 +18,19 @@ import androidx.work.WorkerParameters
 import io.nekohasekai.sfa.Application
 import io.nekohasekai.sfa.R
 import io.nekohasekai.sfa.compose.MainActivity
+import io.nekohasekai.sfa.constant.Status
 import io.nekohasekai.sfa.database.Settings
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+
+private enum class RestoreOutcome {
+    STARTED,
+    ABORTED,
+    TIMED_OUT,
+}
 
 /**
  * A last-resort backstop for the tunnel dying with nobody watching: a core crash that took
@@ -40,6 +52,16 @@ class WatchdogWork {
         private const val WORK_NAME = "TunnelWatchdog"
         private const val NOTIFICATION_ID = 0x5744
         const val CHANNEL_ID = "watchdog"
+
+        /**
+         * Waiting for [BoxService.start] to accept the request covers the network barrier's
+         * own 15 s ceiling; the settle window then lets the service move Starting -> Started
+         * before we claim it is back.
+         */
+        private const val START_REQUEST_TIMEOUT_MS = 20_000L
+        private const val START_SETTLE_TIMEOUT_MS = 30_000L
+        private const val STATUS_POLL_MS = 250L
+        private const val SETTINGS_CHECK_MS = 1_000L
 
         /** Re-read [Settings.tarnWatchdog] into the periodic schedule. */
         fun reconfigure() {
@@ -69,21 +91,69 @@ class WatchdogWork {
             // starting, stopped or mid-stop, every one of those states is that instance's
             // own business. Null is the watchdog's case: the process died with the flag up.
             if (BoxService.tunnelStatus != null) return Result.success()
-            return try {
-                BoxService.start()
-                notify(
-                    R.string.tarn_watchdog_recovered_title,
-                    R.string.tarn_watchdog_recovered_body,
+            if (!requestStart()) {
+                Log.e(
+                    TAG,
+                    "watchdog start request was rejected; Android may forbid a background foreground-service start",
                 )
-                Result.success()
-            } catch (e: Exception) {
-                Log.e(TAG, "watchdog restart failed", e)
                 notify(
                     R.string.tarn_watchdog_failed_title,
                     R.string.tarn_watchdog_failed_body,
                 )
-                Result.retry()
+                return Result.retry()
             }
+            return when (awaitStarted()) {
+                RestoreOutcome.STARTED -> {
+                    notify(
+                        R.string.tarn_watchdog_recovered_title,
+                        R.string.tarn_watchdog_recovered_body,
+                    )
+                    Result.success()
+                }
+
+                RestoreOutcome.ABORTED -> {
+                    // BoxService cleared startedByUser because startup failed fatally: retrying
+                    // would only fight the same broken profile, so tell the user once.
+                    notify(
+                        R.string.tarn_watchdog_failed_title,
+                        R.string.tarn_watchdog_failed_body,
+                    )
+                    Result.success()
+                }
+
+                RestoreOutcome.TIMED_OUT -> {
+                    Log.w(TAG, "watchdog restart did not reach Started before the settle window ended")
+                    notify(
+                        R.string.tarn_watchdog_failed_title,
+                        R.string.tarn_watchdog_failed_body,
+                    )
+                    Result.retry()
+                }
+            }
+        }
+
+        private suspend fun requestStart(): Boolean = withTimeoutOrNull(START_REQUEST_TIMEOUT_MS) {
+            suspendCancellableCoroutine { continuation ->
+                BoxService.start(
+                    onStarted = { if (continuation.isActive) continuation.resume(true) },
+                    onFailed = { if (continuation.isActive) continuation.resume(false) },
+                )
+            }
+        } ?: false
+
+        private suspend fun awaitStarted(): RestoreOutcome {
+            val deadline = SystemClock.elapsedRealtime() + START_SETTLE_TIMEOUT_MS
+            var nextSettingsCheck = 0L
+            while (SystemClock.elapsedRealtime() < deadline) {
+                if (BoxService.tunnelStatus == Status.Started) return RestoreOutcome.STARTED
+                val now = SystemClock.elapsedRealtime()
+                if (now >= nextSettingsCheck) {
+                    nextSettingsCheck = now + SETTINGS_CHECK_MS
+                    if (!Settings.startedByUser) return RestoreOutcome.ABORTED
+                }
+                delay(STATUS_POLL_MS)
+            }
+            return if (BoxService.tunnelStatus == Status.Started) RestoreOutcome.STARTED else RestoreOutcome.TIMED_OUT
         }
 
         private fun notify(titleRes: Int, bodyRes: Int) {

@@ -75,7 +75,7 @@ class VlessImporterManagedConfigTest {
 
     @Test
     fun `recognises every protocol the importer can emit`() {
-        listOf("vless", "trojan", "shadowsocks", "vmess", "hysteria2", "tuic", "anytls").forEach { type ->
+        listOf("vless", "trojan", "shadowsocks", "vmess", "hysteria2", "tuic", "anytls", "masque").forEach { type ->
             val json = config(
                 outbounds = """
                     [{"type": "$type", "tag": "node", "server": "example.com"},

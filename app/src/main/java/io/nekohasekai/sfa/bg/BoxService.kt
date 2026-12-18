@@ -109,7 +109,16 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                 return@launch
             }
             ensureActive()
-            startNow()
+            try {
+                startNow()
+            } catch (e: Exception) {
+                // Android 12+ rejects a foreground-service start from a background caller
+                // (ForegroundServiceStartNotAllowedException); report it instead of letting it
+                // escape this coroutine as an uncaught crash.
+                Log.w(TAG, "start foreground service failed", e)
+                onFailed?.invoke()
+                return@launch
+            }
             ensureActive()
             onStarted?.invoke()
         }

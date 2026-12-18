@@ -194,6 +194,43 @@ class VlessImporterDnsRulesTest {
     }
 
     /**
+     * The loopback app-proxy inbound carries the app's own requests (update checks, profile
+     * fetches). Route rules without an inbound matcher apply to it too, so an unscoped direct
+     * rule would send a fetch for a direct-list domain out over the real interface while the
+     * tunnel is up. Both generated destination rules must stay on the TUN inbound.
+     */
+    @Test
+    fun `generated destination rules apply only to the tun inbound`() {
+        val config = patch()
+        val direct = directRouteRule(config)
+        assertNotNull("no direct route rule", direct)
+        assertEquals(listOf("tun-in"), direct!!.strings("inbound"))
+
+        val resolve = routeRules(config).first { it.optString("action") == "resolve" }
+        assertEquals(listOf("tun-in"), resolve.strings("inbound"))
+    }
+
+    @Test
+    fun `repatch migrates unscoped generated destination rules to the tun scope`() {
+        val config = patch()
+        routeRules(config).forEach { rule ->
+            val generatedDirect = rule.has("domain_suffix") && rule.optString("outbound") == "direct"
+            if (generatedDirect || rule.optString("action") == "resolve") {
+                rule.remove("inbound")
+            }
+        }
+        val patched = VlessImporter.applyCurrentSettings(config.toString())
+        assertNotNull("managed config was not patched", patched)
+        val rules = routeRules(JSONObject(patched!!))
+        val directs = rules.filter { it.has("domain_suffix") && it.optString("outbound") == "direct" }
+        assertEquals("stale unscoped direct rule must be replaced, not kept", 1, directs.size)
+        assertEquals(listOf("tun-in"), directs.single().strings("inbound"))
+        val resolves = rules.filter { it.optString("action") == "resolve" }
+        assertEquals(1, resolves.size)
+        assertEquals(listOf("tun-in"), resolves.single().strings("inbound"))
+    }
+
+    /**
      * The phone-resolve runs synchronously in pre-match and rejects on error, so an
      * unbounded lookup stalls every new googlevideo host for the full DNS timeout.
      * It must fail fast; the names it covers are cache-warm in the common case.
@@ -202,6 +239,34 @@ class VlessImporterDnsRulesTest {
     fun `phone-resolve rule is bounded by an explicit timeout`() {
         val rule = routeRules(patch()).first { it.optString("action") == "resolve" }
         assertEquals("3s", rule.optString("timeout"))
+    }
+
+    @Test
+    fun `forced tunnel dns resolves phone-resolved hosts through the tunneled doh server`() {
+        val auto = routeRules(patch(dnsRoute = Settings.DNS_ROUTE_AUTO)).first { it.optString("action") == "resolve" }
+        assertFalse("auto should keep the off-tunnel bootstrap resolver", auto.has("server"))
+
+        val tunnel = routeRules(patch(dnsRoute = Settings.DNS_ROUTE_TUNNEL)).first { it.optString("action") == "resolve" }
+        assertEquals("doh", tunnel.optString("server"))
+
+        val direct = routeRules(patch(dnsRoute = Settings.DNS_ROUTE_DIRECT)).first { it.optString("action") == "resolve" }
+        assertFalse("direct DNS already reaches doh through the default resolver", direct.has("server"))
+    }
+
+    @Test
+    fun `switching away from forced tunnel dns removes the tunnel resolve server`() {
+        val tunnelConfig = patch(dnsRoute = Settings.DNS_ROUTE_TUNNEL)
+        val previousRoute = Settings.tarnDnsRoute
+        try {
+            Settings.tarnDnsRoute = Settings.DNS_ROUTE_AUTO
+            val patched = VlessImporter.applyCurrentSettings(tunnelConfig.toString())
+            assertNotNull("managed config was not patched", patched)
+            val resolves = routeRules(JSONObject(patched!!)).filter { it.optString("action") == "resolve" }
+            assertEquals("stale resolve rule must be replaced, not duplicated", 1, resolves.size)
+            assertFalse("auto must drop the forced tunnel server", resolves.single().has("server"))
+        } finally {
+            Settings.tarnDnsRoute = previousRoute
+        }
     }
 
     /**

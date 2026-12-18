@@ -14,6 +14,7 @@ import io.nekohasekai.sfa.database.ProfileManager
 import io.nekohasekai.sfa.database.Settings
 import io.nekohasekai.sfa.database.TypedProfile
 import io.nekohasekai.sfa.utils.OlcRtcUri
+import io.nekohasekai.sfa.utils.SingBoxConfigParser
 import io.nekohasekai.sfa.utils.VlessImporter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -619,7 +620,7 @@ object TarnServerRepository {
             ?.takeIf { it.isFile }
             ?.readText()
             ?.trim()
-            ?.takeIf { it.isNotEmpty() }
+            ?.takeIf { it.isNotEmpty() && !SingBoxConfigParser.isSource(it) }
     }
 
     /** The `<id>.sub` file naming the subscription a profile belongs to; absent when standalone. */

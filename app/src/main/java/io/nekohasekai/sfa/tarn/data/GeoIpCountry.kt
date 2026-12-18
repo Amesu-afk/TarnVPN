@@ -31,6 +31,22 @@ object GeoIpCountry {
         return countryForIp(context, address)
     }
 
+    /**
+     * True when [host] is already an IPv4 or IPv6 literal, whose "resolution" is purely local
+     * and never touches the DNS resolver — safe to evaluate while a tunnel is up.
+     */
+    fun isIpLiteral(host: String): Boolean {
+        val value = host.trim()
+        if (value.isEmpty()) return false
+        if (value.contains(':')) {
+            return value.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+        }
+        val octets = value.split('.')
+        return octets.size == 4 && octets.all { octet ->
+            octet.isNotEmpty() && octet.all(Char::isDigit) && (octet.toIntOrNull() ?: -1) in 0..255
+        }
+    }
+
     fun countryForIp(context: Context, address: ByteArray): String? {
         if (address.size != 4) return null
         val db = ensureLoaded(context) ?: return null
@@ -44,6 +60,10 @@ object GeoIpCountry {
     /**
      * All addresses the name resolves to are candidates; the first IPv4 one is the closest
      * match to what the core will dial. DNS failures are a miss, not an error.
+     *
+     * Uses the system resolver, so callers must only invoke this while no TUN is active:
+     * TarnVPN is excluded from its own VPN, and a lookup made while connected would leak the
+     * VPN endpoint's hostname to the local DNS resolver.
      */
     private fun resolveIPv4(host: String): ByteArray? = runCatching {
         InetAddress.getAllByName(host)
