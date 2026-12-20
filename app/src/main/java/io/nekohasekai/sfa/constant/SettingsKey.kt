@@ -93,6 +93,7 @@ object SettingsKey {
     const val TARN_APP_PROXY_USER = "tarn_app_proxy_user"
     const val TARN_APP_PROXY_PASSWORD = "tarn_app_proxy_password"
     const val TARN_XHTTP_POOL = "tarn_xhttp_pool"
+    const val TARN_DUAL_STACK = "tarn_dual_stack"
     const val TARN_CONFIG_GENERATION = "tarn_config_generation"
 
     // cache

@@ -136,9 +136,14 @@ internal object SingBoxConfigParser {
         val outbound = root.optJSONObject(SOURCE_OUTBOUND) ?: return null
         val tag = str(outbound, "tag").ifBlank { defaultTag(outbound) }
         if (tag.isBlank()) return null
-        val primary = copy(outbound).apply { put("tag", tag) }
+        val primary = copy(outbound).apply {
+            put("tag", tag)
+            normalizeXhttpSession(this)
+        }
         val detours = (0 until (root.optJSONArray(SOURCE_DETOURS)?.length() ?: 0)).mapNotNull { index ->
-            root.optJSONArray(SOURCE_DETOURS)?.optJSONObject(index)?.let(::copy)
+            root.optJSONArray(SOURCE_DETOURS)?.optJSONObject(index)?.let { raw ->
+                copy(raw).also(::normalizeXhttpSession)
+            }
         }
         return ProxyUriParser.ParsedOutbound(tag, primary, source, detours)
     }
@@ -176,9 +181,57 @@ internal object SingBoxConfigParser {
 
     private fun copy(obj: JSONObject): JSONObject = JSONObject(obj.toString())
 
+    private val SESSION_TABLE_KEYS = setOf("sessiontable", "sessionidtable")
+    private val SESSION_LENGTH_KEYS = setOf("sessionlength", "sessionidlength")
+
+    /**
+     * Rewrites the xhttp session-id knobs to the bundled core's spelling. Panels (3x-ui)
+     * and Xray configs use `session_id_table` / `session_id_length` (Xray's
+     * sessionIDTable/sessionIDLength), while the core's option layer accepts only
+     * `session_table` / `session_length`; its strict decoder fails the whole import with
+     * `unknown field "session_id_length"` at Libbox.checkConfig otherwise. The transport
+     * also rejects a pair with one half set, while Xray silently falls back to the default
+     * UUID in that case, so a lone knob is dropped. Callers pass a private copy.
+     */
+    private fun normalizeXhttpSession(outbound: JSONObject) {
+        val transport = outbound.optJSONObject("transport") ?: return
+        if (!str(transport, "type").equals("xhttp", ignoreCase = true)) return
+        val keys = transport.keys().asSequence().toList()
+        fun folded(key: String): String = key.lowercase().filter { it.isLetterOrDigit() }
+        val tableKeys = keys.filter { folded(it) in SESSION_TABLE_KEYS }
+        val lengthKeys = keys.filter { folded(it) in SESSION_LENGTH_KEYS }
+        if (tableKeys.isEmpty() && lengthKeys.isEmpty()) return
+        val table = tableKeys.firstNotNullOfOrNull { scalarText(transport.opt(it)) }
+        val length = lengthKeys.firstNotNullOfOrNull { scalarText(transport.opt(it)) }
+        (tableKeys + lengthKeys).forEach(transport::remove)
+        if (table != null && length != null) {
+            transport.put("session_table", table)
+            transport.put("session_length", length)
+        }
+    }
+
+    private fun scalarText(value: Any?): String? {
+        return when (value) {
+            null, JSONObject.NULL -> null
+            is String -> value.trim().takeIf { it.isNotEmpty() }
+            is Number -> value.toString()
+            is JSONArray -> when (value.length()) {
+                0 -> null
+                1 -> scalarText(value.opt(0))
+                else -> {
+                    val from = scalarText(value.opt(0)) ?: return null
+                    val to = scalarText(value.opt(1)) ?: from
+                    "$from-$to"
+                }
+            }
+            else -> null
+        }
+    }
+
     private fun identityObject(raw: JSONObject): JSONObject = copy(raw).apply {
         remove("tag")
         remove("detour")
+        normalizeXhttpSession(this)
     }
 
     private fun expand(
@@ -263,9 +316,15 @@ internal object SingBoxConfigParser {
         tagMap[leafTag] = uniqueTag(primaryTag(leafTag, leaf), used)
         chainTags.forEach { tag -> tagMap[tag] = uniqueTag(tag, used) }
 
-        val primary = copy(leaf).apply { put("tag", tagMap.getValue(leafTag)) }
+        val primary = copy(leaf).apply {
+            put("tag", tagMap.getValue(leafTag))
+            normalizeXhttpSession(this)
+        }
         val detours = chainTags.map { tag ->
-            copy(entries.getValue(tag)).apply { put("tag", tagMap.getValue(tag)) }
+            copy(entries.getValue(tag)).apply {
+                put("tag", tagMap.getValue(tag))
+                normalizeXhttpSession(this)
+            }
         }
         fun remapDetour(outbound: JSONObject) {
             val target = str(outbound, "detour")

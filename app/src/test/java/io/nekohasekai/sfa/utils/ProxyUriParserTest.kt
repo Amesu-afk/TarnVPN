@@ -361,8 +361,37 @@ class ProxyUriParserTest {
         ).getJSONObject("transport")
         assertEquals("header", transport.optString("session_placement"))
         assertEquals("X-New-Session", transport.optString("session_key"))
-        assertEquals("Base62", transport.optString("session_id_table"))
-        assertEquals("12-12", transport.optString("session_id_length"))
+        // The bundled core's option layer spells the pair session_table/session_length;
+        // session_id_table/session_id_length fail its strict decoder as unknown fields.
+        assertEquals("Base62", transport.optString("session_table"))
+        assertEquals("12-12", transport.optString("session_length"))
+        assertFalse(transport.has("session_id_table"))
+        assertFalse(transport.has("session_id_length"))
+    }
+
+    @Test
+    fun `accepts the core session id spellings as well as xray ones`() {
+        val extra = Uri.encode("""{"session_table":"Base62","session_length":"16-32"}""")
+        val transport = parse(
+            "vless://uuid@example.com:443?type=xhttp&mode=packet-up&extra=$extra",
+        ).getJSONObject("transport")
+        assertEquals("Base62", transport.optString("session_table"))
+        assertEquals("16-32", transport.optString("session_length"))
+    }
+
+    @Test
+    fun `drops a lone xhttp session id knob like xray's uuid fallback`() {
+        // Observed in the reported subscription: extra carries sessionIDLength without a
+        // table. Xray's GenerateSessionID ignores the lone knob and keeps the UUID; the
+        // core's resolveSessionID rejects half a pair at load, so it must not be forwarded.
+        val extra = Uri.encode("""{"sessionIDLength":"16-32"}""")
+        val transport = parse(
+            "vless://uuid@example.com:443?type=xhttp&mode=packet-up&extra=$extra",
+        ).getJSONObject("transport")
+        assertFalse(transport.has("session_table"))
+        assertFalse(transport.has("session_length"))
+        assertFalse(transport.has("session_id_table"))
+        assertFalse(transport.has("session_id_length"))
     }
 
     @Test(expected = IllegalArgumentException::class)

@@ -76,12 +76,26 @@ object ProxyUriParser {
         if (enabled && recordFragment) tls.put("record_fragment", true) else tls.remove("record_fragment")
     }
 
+    /** "v4"/"v6" for IP literals, null for hostnames. Brackets are stripped by Uri.host. */
+    internal fun addressFamily(address: String): String? = when {
+        address.contains(':') -> "v6"
+        IPV4_LITERAL.matches(address) -> "v4"
+        else -> null
+    }
+
+    internal fun isIpLiteral(address: String): Boolean = addressFamily(address) != null
+
+    private val IPV4_LITERAL = Regex("""^(\d{1,3}\.){3}\d{1,3}$""")
+
     // ---- vless ------------------------------------------------------------------------
 
     private fun parseVless(rawUri: String, fragmentEnabled: Boolean): ParsedOutbound {
         val uri = Uri.parse(rawUri)
         val userInfo = uri.userInfo ?: throw IllegalArgumentException("Missing UUID in vless URL")
-        val host = uri.host ?: throw IllegalArgumentException("Missing host in vless URL")
+        // Android's Uri keeps the brackets of an IPv6 literal; sing-box's `server` wants the
+        // bare address (a bracketed one is treated as a hostname and fails to resolve).
+        val host = (uri.host ?: throw IllegalArgumentException("Missing host in vless URL"))
+            .removeSurrounding("[", "]")
         val port = portFromUri(rawUri, defaultPort = 443)
         val tag = displayTag(uri, host, port)
         val q = parseQuery(uri.query.orEmpty())
@@ -109,6 +123,15 @@ object ProxyUriParser {
             // import exactly: dropping it makes the profile look valid and then fail only
             // after the transport has connected.
             encryption?.let { put("encryption", it) }
+            // Tarn dual-stack marker: the paired address of the other family, written into
+            // merged profiles' source URIs by VlessImporter.mergeDualStackPairs so a rebuild
+            // from source regenerates the dual-stack outbound. buildConfig consumes and
+            // strips it; it must never reach the core (unknown outbound field).
+            queryValue(q, "tarn_alt_ip")?.trim()?.takeIf { it.isNotBlank() }?.let { alt ->
+                if (isIpLiteral(alt) && addressFamily(alt) != addressFamily(host)) {
+                    put("_tarnDualAlt", alt)
+                }
+            }
             queryValue(q, "packet_encoding", "packetEncoding")
                 ?.trim()
                 ?.lowercase()
@@ -479,7 +502,7 @@ object ProxyUriParser {
      */
     private val XHTTP_STRING_KEYS = listOf(
         "session_placement", "session_key", "seq_placement", "seq_key",
-        "session_id_table", "session_id_length",
+        "session_table", "session_length",
         "uplink_data_placement", "uplink_data_key", "uplink_chunk_size", "uplink_http_method",
         "x_padding_bytes", "x_padding_key", "x_padding_header", "x_padding_placement", "x_padding_method",
         "sc_max_each_post_bytes", "sc_min_posts_interval_ms",
@@ -488,7 +511,7 @@ object ProxyUriParser {
     private val XHTTP_BOOL_KEYS = listOf("x_padding_obfs_mode", "no_grpc_header")
 
     private val XHTTP_RANGE_KEYS = setOf(
-        "session_id_length",
+        "session_length",
         "uplink_chunk_size",
         "x_padding_bytes",
         "sc_max_each_post_bytes",
@@ -511,9 +534,13 @@ object ProxyUriParser {
         // An explicit query parameter beats the same key inside `extra`.
         q.forEach { (key, value) -> flat[foldKey(key)] = value }
         // xray-core #6258 renamed sessionPlacement/sessionKey and added two generation knobs.
-        // Keep our stable snake_case config surface while accepting the canonical 3x-ui names.
+        // The core option layer spells the generation pair session_table/session_length, while
+        // Xray and 3x-ui spell it sessionIDTable/sessionIDLength (which folds differently);
+        // accept both without the renamed key being dropped.
         aliasFoldedField(flat, "sessionIDPlacement", "sessionPlacement")
         aliasFoldedField(flat, "sessionIDKey", "sessionKey")
+        aliasFoldedField(flat, "sessionIDTable", "sessionTable")
+        aliasFoldedField(flat, "sessionIDLength", "sessionLength")
         return flat
     }
 
@@ -534,6 +561,14 @@ object ProxyUriParser {
             booleanValue(fields[foldKey(key)])?.let { transport.put(key, it) }
         }
         headerObject(fields[foldKey("headers")])?.let { transport.put("headers", it) }
+        // The core rejects a session id pair with only one half set, while Xray ignores a
+        // lone knob and keeps the default UUID (GenerateSessionID's table != "" && length > 0).
+        val hasTable = transport.has("session_table")
+        val hasLength = transport.has("session_length")
+        if (hasTable != hasLength) {
+            transport.remove("session_table")
+            transport.remove("session_length")
+        }
     }
 
     private fun foldKey(key: String): String = key.lowercase().filter { it.isLetterOrDigit() }

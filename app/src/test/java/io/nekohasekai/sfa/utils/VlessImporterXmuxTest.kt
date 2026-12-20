@@ -1,5 +1,6 @@
 package io.nekohasekai.sfa.utils
 
+import android.net.Uri
 import io.nekohasekai.sfa.database.Settings
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -61,5 +62,32 @@ class VlessImporterXmuxTest {
         val outbound = proxyOutbound(generated(tcpUri()))
         assertFalse(outbound.has("xmux"))
         assertFalse(outbound.optJSONObject("transport")?.has("xmux") ?: false)
+    }
+
+    private fun xhttpSessionUri(extraJson: String): String {
+        val extra = Uri.encode(extraJson)
+        return "vless://11111111-2222-3333-4444-555555555555@185.28.175.193:443" +
+            "?type=xhttp&security=tls&sni=example.com&path=%2Fx&mode=packet-up&extra=$extra#SessionXhttp"
+    }
+
+    @Test
+    fun `xhttp session id pair imports in the core's spelling`() {
+        val transport = proxyOutbound(
+            generated(xhttpSessionUri("""{"sessionIDTable":"Base62","sessionIDLength":"16-32"}""")),
+        ).getJSONObject("transport")
+        assertEquals("Base62", transport.optString("session_table"))
+        assertEquals("16-32", transport.optString("session_length"))
+        assertFalse(transport.has("session_id_table"))
+        assertFalse(transport.has("session_id_length"))
+    }
+
+    @Test
+    fun `a lone xhttp session id length imports without a half-configured pair`() {
+        val transport = proxyOutbound(
+            generated(xhttpSessionUri("""{"sessionIDLength":"16-32"}""")),
+        ).getJSONObject("transport")
+        assertFalse(transport.has("session_table"))
+        assertFalse(transport.has("session_length"))
+        assertFalse(transport.has("session_id_length"))
     }
 }

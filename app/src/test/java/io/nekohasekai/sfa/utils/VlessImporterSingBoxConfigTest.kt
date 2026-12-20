@@ -3,6 +3,7 @@ package io.nekohasekai.sfa.utils
 import io.nekohasekai.sfa.tarn.data.TarnLinkIdentity
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -205,6 +206,59 @@ class VlessImporterSingBoxConfigTest {
         val masque = outbounds.single { it.getString("type") == "masque" }
         assertEquals(detourTag, masque.getString("tag"))
         assertNotEquals("proxy", detourTag)
+    }
+
+    @Test
+    fun `xhttp session id knobs from a provider config use the core's spelling`() {
+        val body = """
+            {"route":{"final":"proxy"},"outbounds":[
+              {"type":"vless","tag":"proxy","server":"203.0.113.10","server_port":443,
+               "uuid":"11111111-2222-3333-4444-555555555555",
+               "tls":{"enabled":true,"server_name":"example.com"},
+               "transport":{"type":"xhttp","path":"/x","mode":"packet-up",
+                 "session_id_table":"Base62","session_id_length":"16-32"}},
+              {"type":"direct","tag":"direct"}
+            ]}
+        """.trimIndent()
+
+        val server = importSingle(body)
+        fun transportOf(config: String): JSONObject = outboundsOf(JSONObject(config))
+            .single { it.getString("type") == "vless" }
+            .getJSONObject("transport")
+
+        val transport = transportOf(server.config)
+        assertEquals("Base62", transport.optString("session_table"))
+        assertEquals("16-32", transport.optString("session_length"))
+        assertFalse(transport.has("session_id_table"))
+        assertFalse(transport.has("session_id_length"))
+
+        val rebuilt = VlessImporter.rebuildConfig(server.sourceUri)
+        assertTrue(rebuilt != null)
+        val rebuiltTransport = transportOf(rebuilt!!)
+        assertEquals("Base62", rebuiltTransport.optString("session_table"))
+        assertEquals("16-32", rebuiltTransport.optString("session_length"))
+        assertFalse(rebuiltTransport.has("session_id_table"))
+        assertFalse(rebuiltTransport.has("session_id_length"))
+    }
+
+    @Test
+    fun `a lone session id length in a provider config falls back to the uuid`() {
+        val body = """
+            {"route":{"final":"proxy"},"outbounds":[
+              {"type":"vless","tag":"proxy","server":"203.0.113.10","server_port":443,
+               "uuid":"11111111-2222-3333-4444-555555555555",
+               "tls":{"enabled":true,"server_name":"example.com"},
+               "transport":{"type":"xhttp","path":"/x","session_id_length":"16-32"}},
+              {"type":"direct","tag":"direct"}
+            ]}
+        """.trimIndent()
+
+        val transport = outboundsOf(JSONObject(importSingle(body).config))
+            .single { it.getString("type") == "vless" }
+            .getJSONObject("transport")
+        assertFalse(transport.has("session_table"))
+        assertFalse(transport.has("session_length"))
+        assertFalse(transport.has("session_id_length"))
     }
 
     @Test

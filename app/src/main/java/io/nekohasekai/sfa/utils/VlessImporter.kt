@@ -67,8 +67,10 @@ object VlessImporter {
      *     (or resolved off-tunnel) through a direct-list / YouTube domain; with forced tunnel
      *     DNS the phone-resolve rule names the tunneled `doh` server instead of falling back
      *     to the off-tunnel bootstrap resolver.
+     * 21 — a subscription's IPv4/IPv6 profile pair merges into one dual-stack outbound
+     *     dialed by a local hosts name resolving to both addresses, IPv6 first.
      */
-    const val CONFIG_GENERATION = 20
+    const val CONFIG_GENERATION = 21
 
     private data class ConnectionConfigSettings(
         val dnsOption: DnsOption,
@@ -88,6 +90,7 @@ object VlessImporter {
         val directDomains: Set<String>,
         val recordFragment: Boolean,
         val tlsFingerprint: String,
+        val dualStackEnabled: Boolean,
     )
 
     private fun currentConnectionConfigSettings() = ConnectionConfigSettings(
@@ -108,6 +111,7 @@ object VlessImporter {
         directDomains = Settings.tarnDirectDomains,
         recordFragment = Settings.tarnRecordFragment,
         tlsFingerprint = Settings.tarnTlsFingerprint,
+        dualStackEnabled = Settings.tarnDualStackEnabled,
     )
 
     /**
@@ -138,7 +142,8 @@ object VlessImporter {
      */
     fun toSingBoxJson(input: String, fetch: (String) -> String): String {
         val settings = currentConnectionConfigSettings()
-        return buildConfig(parseServers(input, fetch, settings.fragmentEnabled).servers, settings)
+        val parsed = parseServers(input, fetch, settings.fragmentEnabled).servers
+        return buildConfig(mergeDualStackPairs(parsed, settings.dualStackEnabled), settings)
     }
 
     /**
@@ -203,7 +208,7 @@ object VlessImporter {
         val settings = currentConnectionConfigSettings()
         val parsed = parseServers(input, fetch, settings.fragmentEnabled)
         return ImportedServerBatch(
-            servers = parsed.servers.map {
+            servers = mergeDualStackPairs(parsed.servers, settings.dualStackEnabled).map {
                 ImportedServer(it.tag, buildConfig(listOf(it), settings), it.sourceUri)
             },
             totalEntries = parsed.totalEntries,
@@ -211,6 +216,105 @@ object VlessImporter {
             isSubscription = parsed.isSubscription,
             truncatedCount = parsed.truncatedCount,
         )
+    }
+
+    /**
+     * Collapses an IPv4/IPv6 pair for the same server into one dual-stack profile.
+     *
+     * The two links are the same server twice — identical credentials and stream settings,
+     * one literal address of each family (the shape a dual-stack deployment's subscription
+     * produces: the main link on IPv4, a host entry on IPv6). Kept apart they force the
+     * user to pick per network; merged, the single outbound dials a local hosts name that
+     * resolves to both addresses, IPv6 first ([buildConfig] expands the `_tarnDualAlt`
+     * marker this leaves on the outbound).
+     *
+     * The pair is encoded in the merged profile's source URI
+     * (`&tarn_alt_ip=<other family>`, read back by ProxyUriParser) so a later repatch via
+     * [rebuildConfig] regenerates the same dual-stack outbound instead of dropping to
+     * whichever single link was stored. Only the first pair per identity key merges;
+     * anything else (hostnames, mismatched settings, already-marked profiles) is untouched.
+     */
+    private fun mergeDualStackPairs(
+        servers: List<ProxyUriParser.ParsedOutbound>,
+        enabled: Boolean,
+    ): List<ProxyUriParser.ParsedOutbound> {
+        if (!enabled || servers.size < 2) return servers
+
+        fun identityKey(server: ProxyUriParser.ParsedOutbound): String? {
+            val json = server.json
+            val credential = json.optString("uuid").ifBlank { json.optString("password") }
+            if (credential.isBlank()) return null
+            val tls = json.optJSONObject("tls")
+            val reality = tls?.optJSONObject("reality")
+            val transport = json.optJSONObject("transport")
+            // SNI and short-id are deliberately NOT part of the key: 3x-ui picks them at
+            // random from the server's lists on every link it generates, so the v4 and v6
+            // links for one server routinely carry different values (observed live). The
+            // credential + REALITY public key + stream shape already pin the server.
+            return listOf(
+                json.optString("type"),
+                credential,
+                json.optInt("server_port").toString(),
+                json.optString("flow"),
+                json.optString("encryption"),
+                reality?.optString("public_key").orEmpty(),
+                transport?.optString("type").orEmpty(),
+                transport?.optString("path").orEmpty(),
+                transport?.optString("mode").orEmpty(),
+            ).joinToString("\u0000")
+        }
+
+        fun family(server: ProxyUriParser.ParsedOutbound): String? = ProxyUriParser.addressFamily(server.json.optString("server"))
+
+        val groups = LinkedHashMap<String, MutableList<Int>>()
+        servers.forEachIndexed { index, server ->
+            val key = identityKey(server) ?: return@forEachIndexed
+            groups.getOrPut(key) { mutableListOf() }.add(index)
+        }
+
+        val removed = mutableSetOf<Int>()
+        val mergedByV4Index = mutableMapOf<Int, ProxyUriParser.ParsedOutbound>()
+        for (indices in groups.values) {
+            val v4 = indices.firstOrNull { family(servers[it]) == "v4" } ?: continue
+            val v6 = indices.firstOrNull { family(servers[it]) == "v6" } ?: continue
+            val v4Server = servers[v4]
+            val v6Server = servers[v6]
+            // A profile that already carries a marker is a merged profile rebuilding from
+            // its stored URI; stacking a second pair on it would lose the first alternative.
+            if (v4Server.json.optString("_tarnDualAlt").isNotBlank() ||
+                v6Server.json.optString("_tarnDualAlt").isNotBlank()
+            ) {
+                continue
+            }
+            val json = JSONObject(v6Server.json.toString())
+            json.put("tag", v4Server.tag)
+            json.put("_tarnDualAlt", v4Server.json.optString("server"))
+            // tarn_alt_ip must land in the query, before the #fragment: appended after the
+            // fragment it would become part of the display tag and vanish from the parsed
+            // query on rebuild (observed live as profile "TestNewYork-Test&tarn_alt_ip=…"
+            // losing its dual-stack form on the next regenerate).
+            val queryBase = v6Server.sourceUri.substringBefore('#')
+            val fragment = v6Server.sourceUri.substringAfter('#', "")
+            val separator = if (queryBase.contains('?')) "&" else "?"
+            val sourceUri = queryBase + separator +
+                "tarn_alt_ip=" + Uri.encode(v4Server.json.optString("server")) +
+                if (fragment.isEmpty()) "" else "#$fragment"
+            mergedByV4Index[v4] = ProxyUriParser.ParsedOutbound(
+                tag = v4Server.tag,
+                json = json,
+                sourceUri = sourceUri,
+                detours = v6Server.detours,
+            )
+            removed.add(v6)
+        }
+        if (mergedByV4Index.isEmpty()) return servers
+        return servers.mapIndexedNotNull { index, server ->
+            when {
+                index in removed -> null
+                index in mergedByV4Index -> mergedByV4Index[index]
+                else -> server
+            }
+        }
     }
 
     /**
@@ -400,6 +504,7 @@ object VlessImporter {
                 routeFinal,
                 blockQuic,
                 directSuffixes,
+                dualStackHostsFromConfig(config),
             ),
         )
         config.put("experimental", experimentalBlock())
@@ -637,6 +742,28 @@ object VlessImporter {
         return null
     }
 
+    /**
+     * The dual-stack hosts predefined map of an already-generated config, read back so
+     * [applySettings] can regenerate the DNS block without dropping the local names a
+     * merged outbound still dials by. Absent on pre-dual-stack profiles.
+     */
+    private fun dualStackHostsFromConfig(config: JSONObject): Map<String, List<String>> {
+        val servers = config.optJSONObject("dns")?.optJSONArray("servers") ?: return emptyMap()
+        for (i in 0 until servers.length()) {
+            val server = servers.optJSONObject(i) ?: continue
+            if (server.optString("tag") != "hosts") continue
+            val predefined = server.optJSONObject("predefined") ?: return emptyMap()
+            val out = linkedMapOf<String, List<String>>()
+            predefined.keys().forEach { name ->
+                val addresses = predefined.optJSONArray(name) ?: return@forEach
+                out[name] = (0 until addresses.length()).map(addresses::optString)
+                    .filter { it.isNotBlank() }
+            }
+            return out
+        }
+        return emptyMap()
+    }
+
     private fun dnsBlock(
         option: DnsOption,
         protectionEnabled: Boolean,
@@ -645,6 +772,7 @@ object VlessImporter {
         routeFinal: String,
         blockQuic: Boolean,
         directSuffixes: List<String>,
+        dualStackHosts: Map<String, List<String>> = emptyMap(),
     ): JSONObject = JSONObject().apply {
         val tunnelDns = usesTunnelDns(dnsRoute, protectionEnabled, routeFinal)
         put(
@@ -695,6 +823,23 @@ object VlessImporter {
                         JSONObject().apply {
                             put("tag", "local")
                             put("type", "local")
+                        },
+                    )
+                }
+                // Dual-stack local names (see buildConfig): referenced only by the merged
+                // outbound's domain_resolver, never by a DNS rule, so ordinary lookups are
+                // unaffected. The hosts server also reads the system hosts file by default;
+                // that is inert here because nothing routes general queries to this tag.
+                if (dualStackHosts.isNotEmpty()) {
+                    put(
+                        JSONObject().apply {
+                            put("tag", "hosts")
+                            put("type", "hosts")
+                            val predefined = JSONObject()
+                            dualStackHosts.forEach { (name, addresses) ->
+                                predefined.put(name, JSONArray().apply { addresses.forEach(::put) })
+                            }
+                            put("predefined", predefined)
                         },
                     )
                 }
@@ -1658,7 +1803,7 @@ object VlessImporter {
     private fun tunExcludeAddresses(servers: List<ProxyUriParser.ParsedOutbound>): List<String> {
         val prefixes = LinkedHashSet<String>()
         fun add(host: String?) {
-            val value = host?.trim().orEmpty()
+            val value = host?.trim().orEmpty().removePrefix("[").removeSuffix("]")
             if (value.isEmpty()) return
             if (value.contains(':')) {
                 if (IPV6_LITERAL.matches(value)) prefixes += "$value/128"
@@ -1682,6 +1827,9 @@ object VlessImporter {
                 }
             } else {
                 add(outbound.optString("server"))
+                // A dual-stack outbound dials a local hosts name; both real addresses must
+                // stay out of the TUN or the transport to our own server loops into it.
+                add(outbound.optString("_tarnDualAlt"))
             }
         }
         servers.forEach { server ->
@@ -1774,6 +1922,27 @@ object VlessImporter {
             settings.remoteDirectDomains,
             settings.directDomains,
         )
+        // Dual-stack profiles (see mergeDualStackPairs) carry their other-family address in
+        // _tarnDualAlt. They dial a local hosts name instead of a literal, so the dialer
+        // itself races both families (IPv6 first) per connection: on a network where one
+        // family is black-holed the other wins without any profile switching.
+        val dualStackHosts = linkedMapOf<String, List<String>>()
+        val dualNameByIndex = mutableMapOf<Int, String>()
+        if (settings.dualStackEnabled) {
+            servers.forEachIndexed { index, server ->
+                val alt = server.json.optString("_tarnDualAlt")
+                val primary = server.json.optString("server")
+                if (alt.isNotBlank() && primary.isNotBlank() && alt != primary) {
+                    val name = "tarn-dual-$index.local"
+                    dualNameByIndex[index] = name
+                    // Uri.host keeps the brackets of an IPv6 literal; DNS answers and
+                    // route excludes need the bare address.
+                    dualStackHosts[name] = listOf(primary, alt)
+                        .map { it.trim().removePrefix("[").removeSuffix("]") }
+                        .sortedByDescending { it.contains(':') }
+                }
+            }
+        }
 
         val outboundsArr = JSONArray()
         val endpointsArr = JSONArray()
@@ -1800,7 +1969,10 @@ object VlessImporter {
         }
         val tunnelDns = usesTunnelDns(settings.dnsRoute, settings.dnsProtection, routeFinal)
         val routeDnsDirect = !tunnelDns
-        servers.forEach { server ->
+        // Read the TUN excludes before the loop rewrites a dual-stack server to its local
+        // name — afterwards neither literal is left on the outbound for this to find.
+        val tunExcludes = tunExcludeAddresses(servers)
+        servers.forEachIndexed { index, server ->
             // The parser's job is to translate the link; the connection policy on top of it is
             // ours and is applied in one place, so applySettings can reproduce it exactly on a
             // config that was written by an older generator.
@@ -1808,9 +1980,16 @@ object VlessImporter {
                 // sing-box 1.13 removed the wireguard outbound; WireGuard and
                 // AmneziaWG live in the top-level endpoints array.
                 endpointsArr.put(server.json)
-                return@forEach
+                return@forEachIndexed
             }
             applyOutboundPolicy(server.json, settings)
+            dualNameByIndex[index]?.let { dualName ->
+                server.json.put("server", dualName)
+                server.json.put(
+                    "domain_resolver",
+                    JSONObject().put("server", "hosts").put("strategy", "prefer_ipv6"),
+                )
+            }
             outboundsArr.put(server.json)
             server.detours.forEach { detour ->
                 if (detour.optString("type") == "wireguard") {
@@ -1844,6 +2023,7 @@ object VlessImporter {
                     routeFinal,
                     blockQuic,
                     directSuffixes,
+                    dualStackHosts,
                 ),
             )
             put(
@@ -1864,7 +2044,7 @@ object VlessImporter {
                         // be route-bound to the VPN interface itself; small
                         // packets survive, large streams stall. Android 13+
                         // turns these into VpnService.excludeRoute entries.
-                        tunExcludeAddresses(servers).takeIf { it.isNotEmpty() }?.let { excludes ->
+                        tunExcludes.takeIf { it.isNotEmpty() }?.let { excludes ->
                             put("route_exclude_address", JSONArray().apply { excludes.forEach(::put) })
                         }
                     },
@@ -1927,6 +2107,9 @@ object VlessImporter {
             put("experimental", experimentalBlock())
         }
         applyAppProxyInbound(config)
+        // The marker has done its job (hosts DNS server + TUN excludes both read it above);
+        // the core would reject it as an unknown outbound field.
+        servers.forEach { it.json.remove("_tarnDualAlt") }
         return config.toString(2)
     }
 

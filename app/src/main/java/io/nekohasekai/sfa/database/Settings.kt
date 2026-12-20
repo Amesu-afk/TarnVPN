@@ -586,6 +586,16 @@ object Settings {
         }
 
     /**
+     * Merge a subscription's IPv4/IPv6 profile pair (same credentials and stream settings,
+     * one literal address of each family) into a single dual-stack outbound: the server is
+     * dialed by a local hosts name that resolves to both addresses, IPv6 first, so the
+     * dialer itself picks the family the current network can actually reach. A home ISP
+     * that stalls traffic to the server's IPv4 while IPv6 flows (or the reverse on a
+     * v4-only mobile network) then needs no manual profile switching.
+     */
+    var tarnDualStackEnabled by dataStore.boolean(SettingsKey.TARN_DUAL_STACK) { true }
+
+    /**
      * Which [io.nekohasekai.sfa.utils.VlessImporter.CONFIG_GENERATION] the stored profile files
      * were written by. Zero on a fresh install, which is below every real generation, so the
      * one-off repatch in the shell also covers a profile restored from a backup.
