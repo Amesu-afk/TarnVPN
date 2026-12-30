@@ -28,6 +28,10 @@ fun getProps(propName: String): String {
             return value
         }
     }
+    // Signing passwords should not live in the project tree. A direct env var or a property
+    // in ~/.gradle/gradle.properties (GRADLE_USER_HOME) is enough for local and CI builds.
+    System.getenv(propName)?.takeIf { it.isNotBlank() }?.let { return it }
+    (rootProject.findProperty(propName) as? String)?.takeIf { it.isNotBlank() }?.let { return it }
     val propsFile = rootProject.file("local.properties")
     if (propsFile.exists()) {
         val props = Properties()
@@ -52,6 +56,12 @@ fun getVersionProps(propName: String): String {
     }
     return ""
 }
+
+val releaseSigningEnabled = System.getenv("TARN_UNSIGNED_RELEASE") != "1" &&
+    file("tarn-release.keystore").isFile &&
+    getProps("KEYSTORE_PASS").isNotBlank() &&
+    getProps("ALIAS_NAME").isNotBlank() &&
+    getProps("ALIAS_PASS").isNotBlank()
 
 android {
     namespace = "io.nekohasekai.sfa"
@@ -82,33 +92,36 @@ android {
     }
 
     signingConfigs {
-        create("release") {
-            // NOT upstream's release.keystore: that file ships in the public
-            // SagerNet/sing-box-for-android repository, so anyone can sign with it and any
-            // build they produce would be accepted by Android as an update to this app.
-            // tarn-release.keystore is generated locally and gitignored; if it is ever lost,
-            // installed copies can no longer be updated — back it up together with the
-            // KEYSTORE_PASS/ALIAS_* entries in local.properties.
-            storeFile = file("tarn-release.keystore")
-            storePassword = getProps("KEYSTORE_PASS")
-            keyAlias = getProps("ALIAS_NAME")
-            keyPassword = getProps("ALIAS_PASS")
-            // v1+v2 alone verified, but only v3 carries a rotation proof — without it the key
-            // above can never be replaced without every user reinstalling by hand.
-            enableV3Signing = true
+        if (releaseSigningEnabled) {
+            create("release") {
+                // NOT upstream's release.keystore: that file ships in the public
+                // SagerNet/sing-box-for-android repository, so anyone can sign with it and any
+                // build they produce would be accepted by Android as an update to this app.
+                // tarn-release.keystore is generated locally and gitignored; if it is ever lost,
+                // installed copies can no longer be updated — back it up together with the
+                // KEYSTORE_PASS/ALIAS_* entries in ~/.gradle/gradle.properties.
+                storeFile = file("tarn-release.keystore")
+                storePassword = getProps("KEYSTORE_PASS")
+                keyAlias = getProps("ALIAS_NAME")
+                keyPassword = getProps("ALIAS_PASS")
+                // v1+v2 alone verified, but only v3 carries a rotation proof — without it the key
+                // above can never be replaced without every user reinstalling by hand.
+                enableV3Signing = true
+            }
         }
     }
 
     buildTypes {
         debug {
-            if (getProps("KEYSTORE_PASS").isNotEmpty()) {
-                signingConfig = signingConfigs.getByName("release")
-            }
+            // Never signed with the release key: a debuggable APK carrying the production
+            // certificate installs over TarnVPN and exposes private profiles through run-as.
         }
         release {
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("release")
+            // CI builds unsigned release variants (no signing secrets in pull_request jobs).
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             vcsInfo.include = false
         }
     }
@@ -172,9 +185,8 @@ android {
             // code leans on (Uri, Base64, org.json), so the import logic can be tested on the
             // JVM instead of only on a device.
             isIncludeAndroidResources = true
-            // Anything NOT covered by Robolectric would otherwise throw "not mocked"; returning
-            // defaults keeps an unrelated stray call from failing a test about parsing.
-            isReturnDefaultValues = true
+            // Unknown Android APIs must fail loudly instead of returning fake defaults:
+            // anything covered by Android code needs Robolectric to supply the real class.
         }
     }
 

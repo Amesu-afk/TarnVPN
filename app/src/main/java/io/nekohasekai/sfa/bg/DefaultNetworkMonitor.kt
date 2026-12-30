@@ -5,6 +5,7 @@ import android.os.Build
 import io.nekohasekai.libbox.InterfaceUpdateListener
 import io.nekohasekai.sfa.Application
 import java.net.NetworkInterface
+import java.util.concurrent.Executors
 
 object DefaultNetworkMonitor {
 
@@ -51,28 +52,40 @@ object DefaultNetworkMonitor {
         checkDefaultInterfaceUpdate(defaultNetwork)
     }
 
+    private val updateExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "DefaultNetworkMonitor").apply { isDaemon = true }
+    }
+
     private fun checkDefaultInterfaceUpdate(newNetwork: Network?) {
-        val listener = listener ?: return
-        if (newNetwork != null) {
+        if (newNetwork == null) {
+            val listener = listener ?: return
+            runCatching { listener.updateDefaultInterface("", -1, false, false) }
+            return
+        }
+        // Connectivity callbacks arrive on the main looper. The retry loop below sleeps
+        // between attempts while the interface is still coming up and calls into the core
+        // through JNI — keep all of that off the main thread.
+        updateExecutor.execute {
+            val listener = listener ?: return@execute
             for (times in 0 until 10) {
                 val linkProperties = Application.connectivity.getLinkProperties(newNetwork)
                 if (linkProperties == null) {
                     Thread.sleep(100)
                     continue
                 }
-                var interfaceIndex: Int
-                try {
-                    interfaceIndex = NetworkInterface.getByName(linkProperties.interfaceName).index
+                val interfaceIndex = try {
+                    NetworkInterface.getByName(linkProperties.interfaceName).index
                 } catch (e: Exception) {
                     Thread.sleep(100)
                     continue
                 }
-                // The native callback has no acknowledgement and can log an
-                // unresolved interface without throwing. Preserve its retries.
-                listener.updateDefaultInterface(linkProperties.interfaceName, interfaceIndex, false, false)
+                // The native callback has no acknowledgement, so the retries above stay;
+                // repeating a successful update ten times only multiplied JNI work.
+                runCatching {
+                    listener.updateDefaultInterface(linkProperties.interfaceName, interfaceIndex, false, false)
+                }
+                break
             }
-        } else {
-            listener.updateDefaultInterface("", -1, false, false)
         }
     }
 }

@@ -141,7 +141,7 @@ class QRScanViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(useVendorAnalyzer = false) }
             imageAnalysis?.clearAnalyzer()
             imageAnalyzer = ZxingQRCodeAnalyzer(onSuccess, onFailure, onCropArea = ::updateCropArea)
-            imageAnalysis?.setAnalyzer(analysisExecutor, imageAnalyzer!!)
+            imageAnalyzer?.let { imageAnalysis?.setAnalyzer(analysisExecutor, it) }
         }
     }
 
@@ -243,13 +243,22 @@ class QRScanViewModel(application: Application) : AndroidViewModel(application) 
         } else {
             ZxingQRCodeAnalyzer(onSuccess, onFailure, onCropArea = ::updateCropArea)
         }
-        imageAnalysis?.setAnalyzer(analysisExecutor, imageAnalyzer!!)
+        imageAnalyzer?.let { imageAnalysis?.setAnalyzer(analysisExecutor, it) }
     }
 
     fun dismissError() {
         showingError.set(false)
         _uiState.update { it.copy(errorMessage = null) }
-        imageAnalysis?.setAnalyzer(analysisExecutor, imageAnalyzer!!)
+        imageAnalyzer?.let { imageAnalysis?.setAnalyzer(analysisExecutor, it) }
+    }
+
+    /** Releases the camera and analyzer when the scanner sheet goes away. */
+    fun stopCamera() {
+        runCatching { camera?.cameraControl?.enableTorch(false) }
+        _uiState.update { it.copy(torchEnabled = false) }
+        runCatching { imageAnalysis?.clearAnalyzer() }
+        runCatching { cameraProvider?.unbindAll() }
+        camera = null
     }
 
     fun clearResult() {
@@ -359,7 +368,7 @@ class QRScanViewModel(application: Application) : AndroidViewModel(application) 
         } catch (e: Exception) {
             _uiState.update { it.copy(errorMessage = e.message) }
             resetQRSState()
-            imageAnalysis?.setAnalyzer(analysisExecutor, imageAnalyzer!!)
+            imageAnalyzer?.let { imageAnalysis?.setAnalyzer(analysisExecutor, it) }
         }
     }
 
@@ -386,6 +395,7 @@ class QRScanViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        stopCamera()
         super.onCleared()
         analysisExecutor.shutdown()
     }

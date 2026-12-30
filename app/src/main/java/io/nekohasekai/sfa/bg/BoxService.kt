@@ -39,7 +39,6 @@ import io.nekohasekai.sfa.constant.Status
 import io.nekohasekai.sfa.database.Profile
 import io.nekohasekai.sfa.database.ProfileManager
 import io.nekohasekai.sfa.database.Settings
-import io.nekohasekai.sfa.ktx.hasPermission
 import io.nekohasekai.sfa.utils.AppProxy
 import io.nekohasekai.sfa.utils.ClientConfigSanitizer
 import io.nekohasekai.sfa.utils.RuDirectDomainUpdater
@@ -66,6 +65,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 
 class BoxService(private val service: Service, private val platformInterface: PlatformInterface) : CommandServerHandler {
@@ -93,6 +93,22 @@ class BoxService(private val service: Service, private val platformInterface: Pl
 
         private val tunnelStatusLock = Any()
         private var tunnelStatusOwner: Any? = null
+        private val tunnelStatusListeners = CopyOnWriteArrayList<(Status?) -> Unit>()
+
+        /** Process-local observers (the Activity) so external starts update a live UI. */
+        fun addTunnelStatusListener(listener: (Status?) -> Unit) {
+            tunnelStatusListeners.add(listener)
+        }
+
+        fun removeTunnelStatusListener(listener: (Status?) -> Unit) {
+            tunnelStatusListeners.remove(listener)
+        }
+
+        private fun publishTunnelStatus(status: Status?) {
+            tunnelStatusListeners.toList().forEach { listener ->
+                runCatching { listener(status) }
+            }
+        }
 
         // Network monitor and olcRTC are process-global even though each Android Service
         // instance owns a BoxService. Serialize their start/stop across service replacement,
@@ -104,7 +120,17 @@ class BoxService(private val service: Service, private val platformInterface: Pl
 
         @OptIn(DelicateCoroutinesApi::class)
         fun start(onStarted: (() -> Unit)? = null, onFailed: (() -> Unit)? = null): Job = GlobalScope.launch(Dispatchers.Main) {
-            if (!VpnNetworkBarrier.awaitNoVpn()) {
+            // A live service already owns this process; avoid a 15-second network-barrier
+            // wait (and a duplicate start) when the tile/watchdog/UI asks while it is up.
+            val current = tunnelStatus
+            if (current == Status.Starting || current == Status.Started) {
+                onStarted?.invoke()
+                return@launch
+            }
+            // The barrier polls ConnectivityManager for up to 15 s but touches no UI, so run
+            // it on IO instead of dispatching binder calls from the main thread every 100 ms.
+            val barrierPassed = withContext(Dispatchers.IO) { VpnNetworkBarrier.awaitNoVpn() }
+            if (!barrierPassed) {
                 onFailed?.invoke()
                 return@launch
             }
@@ -177,13 +203,20 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                 tunnelStatusOwner = tunnelStatusOwnerToken
                 tunnelStatus = it
             }
+            publishTunnelStatus(it)
         }
 
-    private fun clearTunnelStatus(): Unit = synchronized(tunnelStatusLock) {
-        if (tunnelStatusOwner === tunnelStatusOwnerToken) {
-            tunnelStatusOwner = null
-            tunnelStatus = null
+    private fun clearTunnelStatus() {
+        val cleared = synchronized(tunnelStatusLock) {
+            if (tunnelStatusOwner === tunnelStatusOwnerToken) {
+                tunnelStatusOwner = null
+                tunnelStatus = null
+                true
+            } else {
+                false
+            }
         }
+        if (cleared) publishTunnelStatus(null)
     }
 
     init {
@@ -456,20 +489,24 @@ class BoxService(private val service: Service, private val platformInterface: Pl
      * the stored file patched in place.
      */
     private fun currentProfileContent(profile: Profile, stored: String): String {
+        // Every client profile that reaches the core must actually capture traffic through a
+        // TUN. A profile without one (proxy-only or app-proxy-only) must fail visibly instead
+        // of starting "Connected" with nothing captured.
+        val requireTun = true
         val file = File(profile.typed.path)
         val source = runCatching {
             File(file.parentFile, file.nameWithoutExtension + ".vless")
                 .takeIf { it.isFile }?.readText()?.trim()
         }.getOrNull()
         val managed = VlessImporter.isManagedConfig(stored)
-        val prepared = if (managed) stored else ClientConfigSanitizer.sanitize(stored)
+        val prepared = if (managed) stored else ClientConfigSanitizer.sanitize(stored, requireTun)
         var fallback = VlessImporter.applyCurrentSettings(prepared) ?: prepared
         fallback = VlessImporter.applyTunStack(fallback) ?: fallback
         fallback = VlessImporter.applySplitTunnelGuard(fallback) ?: fallback
-        fallback = ClientConfigSanitizer.sanitize(fallback)
+        fallback = ClientConfigSanitizer.sanitize(fallback, requireTun)
         if (!source.isNullOrEmpty()) {
             VlessImporter.rebuildConfig(source)?.let { generated ->
-                val safeGenerated = ClientConfigSanitizer.sanitize(generated)
+                val safeGenerated = ClientConfigSanitizer.sanitize(generated, requireTun)
                 val guarded = VlessImporter.applySplitTunnelGuard(safeGenerated) ?: safeGenerated
                 return validatedConfig(guarded, fallback, "regenerated")
             }
@@ -519,10 +556,6 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             return
         }
         try {
-            withContext(Dispatchers.Main) {
-                notification.show(lastProfileName, R.string.status_starting)
-            }
-
             val selectedProfileId = Settings.selectedProfile
             if (selectedProfileId == -1L) {
                 stopAndAlert(generation, server, Alert.EmptyConfiguration)
@@ -579,7 +612,14 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                     }
                     DefaultNetworkMonitor.start(platformInterface)
                     val olcRtcEndpoint = olcRtcRuntime.startForProfile(File(profile.typed.path))
-                    SplitTunnelPolicy.updateTransitional(selection)
+                    if (!isCurrentGeneration(generation) || runtimeResourcesOwner !== platformInterface) {
+                        releaseStaleServer(server)
+                        AppProxy.endReload()
+                        return@withLock
+                    }
+                    // Fresh start: there is no previous tun0 to stay compatible with, so publish
+                    // the exact selection instead of intersecting with a stale fail-closed state.
+                    SplitTunnelPolicy.update(selection)
                     // The reserved app-proxy port is released only here, milliseconds
                     // before the core binds it — see AppProxy's squatting window note.
                     AppProxy.releaseReservation()
@@ -604,16 +644,13 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             if (!resourcesStarted) return
 
             if (server.needWIFIState()) {
-                val wifiPermission =
-                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                        android.Manifest.permission.ACCESS_FINE_LOCATION
-                    } else {
-                        android.Manifest.permission.ACCESS_BACKGROUND_LOCATION
-                    }
-                if (!service.hasPermission(wifiPermission)) {
-                    stopAndAlert(generation, server, Alert.RequestLocationPermission)
-                    return
-                }
+                stopAndAlert(
+                    generation,
+                    server,
+                    Alert.StartService,
+                    service.getString(R.string.error_wifi_state_unavailable),
+                )
+                return
             }
 
             val started = withContext(Dispatchers.Main) {
@@ -677,6 +714,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         }
         if (!isCurrentGeneration(generation)) {
             releaseStaleServer(server)
+            AppProxy.endReload()
             return
         }
         val selectedProfileId = Settings.selectedProfile
@@ -724,6 +762,11 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                     return@withLock
                 }
                 val olcRtcEndpoint = olcRtcRuntime.startForProfile(File(profile.typed.path))
+                if (!isCurrentGeneration(generation) || runtimeResourcesOwner !== platformInterface) {
+                    releaseStaleServer(server)
+                    AppProxy.endReload()
+                    return@withLock
+                }
                 SplitTunnelPolicy.updateTransitional(selection)
                 AppProxy.releaseReservation()
                 server.startOrReloadService(
@@ -746,16 +789,13 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         if (!resourcesReloaded) return
 
         if (server.needWIFIState()) {
-            val wifiPermission =
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                    android.Manifest.permission.ACCESS_FINE_LOCATION
-                } else {
-                    android.Manifest.permission.ACCESS_BACKGROUND_LOCATION
-                }
-            if (!service.hasPermission(wifiPermission)) {
-                stopAndAlert(generation, server, Alert.RequestLocationPermission)
-                return
-            }
+            stopAndAlert(
+                generation,
+                server,
+                Alert.StartService,
+                service.getString(R.string.error_wifi_state_unavailable),
+            )
+            return
         }
         syncNetworkRecovery()
         syncOlcRtcWatchdog()
@@ -821,11 +861,16 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         val deepIdle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && power.isDeviceIdleMode
         val lightIdle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && power.isDeviceLightIdleMode
         val needsRecovery = wakeRecoveryPolicy.update(power.isInteractive, deepIdle, lightIdle, SystemClock.elapsedRealtime())
-        synchronized(commandServerLifecycleLock) {
-            val current = commandServer ?: return
-            if (destroyed || shuttingDown || status.value != Status.Started) return
-            runCatching { if (deepIdle) current.pause() else current.wake() }
-                .onFailure { Log.w(TAG, "idle mode update failed", it) }
+        // The broadcast lands on main; a native closeService() in closeServer() holds
+        // commandServerLifecycleLock and can take seconds. Do the locked pause/wake on IO so
+        // the main thread never blocks behind teardown.
+        recoveryScope.launch {
+            synchronized(commandServerLifecycleLock) {
+                val current = commandServer ?: return@synchronized
+                if (destroyed || shuttingDown || status.value != Status.Started) return@synchronized
+                runCatching { if (deepIdle) current.pause() else current.wake() }
+                    .onFailure { Log.w(TAG, "idle mode update failed", it) }
+            }
         }
         if (needsRecovery && Settings.tarnNetworkRecovery) {
             // Closing stale sockets needs no radio reassociation delay. Applications
@@ -953,6 +998,9 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         // anything at all, because they all end up here.
         Log.i(TAG, "stopService status=${status.value} generation=${lifecycleGeneration.get()} stopRequested=$stopRequested server=${commandServer?.let { System.identityHashCode(it) }} descriptor=${tunDescriptors.handoff?.let { System.identityHashCode(it) }}")
         if (status.value == Status.Stopped) return
+        // Wakes a blocking olcRTC waitReady (up to 60 s) that otherwise keeps the reload and
+        // runtime mutexes busy long after the user asked to stop.
+        GlobalScope.launch(Dispatchers.IO) { runCatching { olcRtcRuntime.interrupt() } }
         val stopGeneration = synchronized(lifecycleLock) {
             // Claim the deliberate stop synchronously, before the async graceful
             // teardown below. Previously startedByUser was cleared only in
@@ -1040,6 +1088,9 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                 }
             }
         synchronized(lifecycleLock) { cleanupJob = cleanup }
+        val startWasQueued = synchronized(lifecycleLock) {
+            pendingStartIntent != null && pendingStartToken == startRequestToken
+        }
         cleanup.invokeOnCompletion {
             GlobalScope.launch(Dispatchers.Main) {
                 val pending = synchronized(lifecycleLock) {
@@ -1051,11 +1102,18 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                 }
                 if (pending != null && status.value == Status.Stopped && !destroyed) {
                     onStartCommand(pending)
+                } else if (startWasQueued && pending == null && status.value == Status.Stopped && !destroyed) {
+                    // The queued start was cancelled while cleanup ran; finish the stop that
+                    // terminate() deliberately deferred so the service is not left running
+                    // without a foreground notification.
+                    service.stopSelf()
                 }
             }
         }
         status.value = Status.Stopped
-        service.stopSelf()
+        // A start queued while Stopping must keep the service alive for the replay above;
+        // stopSelf() here would let the system destroy it before the queued intent runs.
+        if (!startWasQueued) service.stopSelf()
         cleanup.start()
     }
 
@@ -1105,20 +1163,28 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         if (intent != null) {
             when (status.value) {
                 Status.Starting, Status.Started -> return Service.START_STICKY
-                Status.Stopping -> return queueStart(intent)
-                Status.Stopped -> if (cleanupJob != null) return queueStart(intent)
-                else -> return Service.START_STICKY
+                else -> {
+                    // startForegroundService() starts the five-second foreground-notification
+                    // timer before this call. Show it now, including when the request is queued
+                    // behind an async cleanup, or Android kills the service / raises an ANR.
+                    notification.show(lastProfileName, R.string.status_starting)
+                    if (status.value == Status.Stopping || cleanupJob != null) {
+                        return queueStart(intent)
+                    }
+                }
             }
-        }
-        if (status.value != Status.Stopped) return Service.START_STICKY
-        // A start the system performed on its own (process killed, service recreated)
-        // arrives with a null intent. Resurrect the tunnel only if the user last had it
-        // up: stopService() claims a deliberate stop synchronously (and terminate() /
-        // stopAndAlert() clear it as well), so a deliberate disconnect is never brought
-        // back behind the user's back — even if the process dies mid-teardown.
-        if (intent == null && !Settings.startedByUser) {
-            service.stopSelf()
-            return Service.START_NOT_STICKY
+        } else {
+            if (status.value != Status.Stopped) return Service.START_STICKY
+            // A start the system performed on its own (process killed, service recreated)
+            // arrives with a null intent. Resurrect the tunnel only if the user last had it
+            // up: stopService() claims a deliberate stop synchronously (and terminate() /
+            // stopAndAlert() clear it as well), so a deliberate disconnect is never brought
+            // back behind the user's back — even if the process dies mid-teardown.
+            if (!Settings.startedByUser) {
+                service.stopSelf()
+                return Service.START_NOT_STICKY
+            }
+            notification.show(lastProfileName, R.string.status_starting)
         }
         runtimeResourcesOwner = platformInterface
         synchronized(closedServers) { closedServers.clear() }
@@ -1193,6 +1259,11 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         }
         AppProxy.markNotReady()
         AppProxy.endReload()
+        if (receiverRegistered) {
+            runCatching { service.unregisterReceiver(receiver) }
+            receiverRegistered = false
+        }
+        runCatching { notification.close() }
         runCatching { status.removeObserver(tunnelStatusObserver) }
             .onFailure { Log.w(TAG, "tunnel status observer detach failed", it) }
         clearTunnelStatus()

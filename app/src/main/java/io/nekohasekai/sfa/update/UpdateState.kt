@@ -27,6 +27,9 @@ object UpdateState {
 
     fun setUpdate(info: UpdateInfo?) {
         if (info?.versionCode != updateInfo.value?.versionCode || info?.downloadUrl != updateInfo.value?.downloadUrl) {
+            // Drop the stale APK along with the pointer, or every new release leaves another
+            // copy in cacheDir/updates until the user clears storage.
+            cachedApkFile.value?.let { old -> runCatching { if (old.exists()) old.delete() } }
             cachedApkFile.value = null
             Settings.cachedApkPath = ""
         }
@@ -46,7 +49,6 @@ object UpdateState {
         downloadProgress.value = null
         downloadError.value = null
         installStatus.value = InstallStatus.Idle
-        cachedApkFile.value = null
         clearCache()
     }
 
@@ -90,6 +92,11 @@ object UpdateState {
     }
 
     private fun clearCache() {
+        // Delete the cached APK too, not just the pointer — otherwise an outdated update
+        // file stays in cacheDir/updates until the user clears app storage.
+        val old = cachedApkFile.value ?: Settings.cachedApkPath.takeIf { it.isNotBlank() }?.let(::File)
+        old?.let { file -> runCatching { if (file.exists()) file.delete() } }
+        cachedApkFile.value = null
         Settings.cachedUpdateInfo = ""
         Settings.cachedApkPath = ""
         Settings.lastShownUpdateVersion = 0

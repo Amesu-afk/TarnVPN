@@ -107,12 +107,14 @@ class VlessImporterDualStackTest {
     }
 
     @Test
-    fun `a link carrying tarn_alt_ip regenerates dual-stack on its own`() {
+    fun `a user link carrying tarn_alt_ip is not trusted and loses the marker`() {
         val uri = v6Uri().replace("#", "&tarn_alt_ip=$v4#")
         val batch = VlessImporter.toSingBoxImportBatch(uri) { "" }
-        val config = JSONObject(batch.servers.single().config)
-        assertEquals("tarn-dual-0.local", proxyOutbound(config).getString("server"))
-        assertTrue(hostsPredefined(config)!!.has("tarn-dual-0.local"))
+        val imported = batch.servers.single()
+        val config = JSONObject(imported.config)
+        assertEquals(v6, proxyOutbound(config).getString("server"))
+        assertEquals(null, hostsPredefined(config))
+        assertFalse("marker must not survive in stored user source", imported.sourceUri.contains("tarn_alt_ip", ignoreCase = true))
     }
 
     @Test

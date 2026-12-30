@@ -46,9 +46,15 @@ object CrashReportManager {
     internal const val CRASH_REPORTS_DIR_NAME = "crash_reports"
     private const val PENDING_JVM_CRASH_FILE_NAME = "CrashReport-JVM.log"
     private const val PENDING_JVM_METADATA_FILE_NAME = "CrashReport-JVM-metadata.json"
+    private const val CACHE_MAX_AGE_MS = 24L * 60 * 60 * 1000
 
-    private val timestampFormat = SimpleDateFormat("yyyy-MM-dd'T'HH-mm-ss", Locale.US).apply {
-        timeZone = TimeZone.getTimeZone("UTC")
+    // SimpleDateFormat is not thread-safe; refresh() runs on IO while report creation and
+    // boot paths use it too. One instance per thread avoids corrupt dates and exceptions.
+    // (Override initialValue() rather than ThreadLocal.withInitial — the latter is API 26.)
+    private val timestampFormat = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH-mm-ss", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
     }
 
     private lateinit var workingDir: File
@@ -218,6 +224,7 @@ object CrashReportManager {
 
     suspend fun delete(report: CrashReport) = withContext(Dispatchers.IO) {
         report.directory.deleteRecursively()
+        deleteCachedReport(report.id)
         val updated = _reports.value.filter { it.id != report.id }
         _reports.value = updated
         _unreadCount.value = updated.count { !it.isRead }
@@ -225,6 +232,7 @@ object CrashReportManager {
 
     suspend fun deleteAll() = withContext(Dispatchers.IO) {
         File(workingDir, CRASH_REPORTS_DIR_NAME).deleteRecursively()
+        File(Application.application.cacheDir, CRASH_REPORTS_DIR_NAME).deleteRecursively()
         _reports.value = emptyList()
         _unreadCount.value = 0
     }
@@ -240,7 +248,7 @@ object CrashReportManager {
         zipFile.delete()
         val strippedDir = File(cacheDir, report.id)
         strippedDir.deleteRecursively()
-        report.directory.copyRecursively(strippedDir, overwrite = true)
+        ConfigRedaction.copyReportFiles(report.directory, strippedDir)
         File(strippedDir, READ_MARKER_FILE_NAME).delete()
         File(strippedDir, ".config-redacted").delete()
         File(strippedDir, ConfigRedaction.MARKER_FILE_NAME).delete()
@@ -251,14 +259,37 @@ object CrashReportManager {
             File(strippedDir, GO_LOG_FILE_NAME).delete()
             File(strippedDir, JVM_LOG_FILE_NAME).delete()
         }
-        Libbox.createZipArchive(strippedDir.path, zipFile.path, useAgeEncryption)
-        ConfigRedaction.restrictPermissions(zipFile)
-        zipFile
+        try {
+            Libbox.createZipArchive(strippedDir.path, zipFile.path, useAgeEncryption)
+            ConfigRedaction.restrictPermissions(zipFile)
+            pruneCacheArtifacts(cacheDir, keepName = zipFile.name)
+            zipFile
+        } finally {
+            strippedDir.deleteRecursively()
+        }
+    }
+
+    private fun deleteCachedReport(reportId: String) {
+        val cacheDir = File(Application.application.cacheDir, CRASH_REPORTS_DIR_NAME)
+        cacheDir.listFiles()?.forEach { file ->
+            if (file.name == reportId || file.name.startsWith("$reportId.")) {
+                runCatching { file.deleteRecursively() }
+            }
+        }
+    }
+
+    private fun pruneCacheArtifacts(cacheDir: File, keepName: String) {
+        val cutoff = System.currentTimeMillis() - CACHE_MAX_AGE_MS
+        cacheDir.listFiles()?.forEach { file ->
+            if (file.name != keepName && file.lastModified() < cutoff) {
+                runCatching { file.deleteRecursively() }
+            }
+        }
     }
 
     private fun nextAvailableReportDir(date: Date): File {
         val crashReportsDir = File(workingDir, CRASH_REPORTS_DIR_NAME)
-        val baseName = timestampFormat.format(date)
+        val baseName = timestampFormat.get()!!.format(date)
         var index = 0
         while (true) {
             val suffix = if (index == 0) "" else "-$index"
@@ -276,7 +307,7 @@ object CrashReportManager {
             name
         }
         return try {
-            timestampFormat.parse(baseName)
+            timestampFormat.get()!!.parse(baseName)
         } catch (_: ParseException) {
             null
         }

@@ -11,4 +11,11 @@ sealed class UpdateCheckException : Exception() {
      * answer about versions. See `GitHubUpdateChecker.TARN_RELEASES_REPO`.
      */
     class NotConfigured : UpdateCheckException()
+
+    /**
+     * The check could not run because the VPN is up and the source (FDroid) has to be queried
+     * directly. Distinct from "no update available": callers must not mark the check time nor
+     * clear an update that was already found.
+     */
+    class TunnelActive : UpdateCheckException()
 }

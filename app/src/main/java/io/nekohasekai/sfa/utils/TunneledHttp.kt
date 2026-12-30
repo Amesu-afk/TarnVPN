@@ -51,6 +51,7 @@ internal object TunneledHttp {
         track: (Socket?) -> Unit,
     ) {
         require(url.protocol == "https") { "Tunneled requests must be HTTPS" }
+        UrlGuard.validateTunnelTarget(url)
         require(maxBytes > 0 && timeoutMs in 1..600_000) { "Invalid HTTP limits" }
         val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         var target = url
@@ -78,6 +79,7 @@ internal object TunneledHttp {
                         ?: error("Missing redirect location")
                     val next = URL(target, location)
                     require(next.protocol == "https") { "Insecure HTTP redirect" }
+                    UrlGuard.validateTunnelTarget(next)
                     target = next
                     closeQuietly(tls)
                     continue
@@ -182,10 +184,7 @@ internal object TunneledHttp {
         agent: String,
         headers: Map<String, String>,
     ) {
-        val path = buildString {
-            append(target.path.ifEmpty { "/" })
-            target.query?.let { append('?').append(it) }
-        }
+        val path = encodeRequestTarget(target)
         val hostHeader = if (portOf(target) == 443) {
             target.host
         } else {
@@ -330,6 +329,34 @@ internal object TunneledHttp {
     }
 
     private fun sanitizeHeader(value: String): String = value.replace("\r", "").replace("\n", "")
+
+    /**
+     * Percent-encodes whitespace, control characters and non-ASCII bytes. A URL built from a
+     * pasted link can contain CR/LF or a space; inserting that raw into the request line
+     * would split the request.
+     */
+    private fun encodeRequestTarget(target: URL): String {
+        val raw = buildString {
+            append(target.path.ifEmpty { "/" })
+            target.query?.let { append('?').append(it) }
+        }
+        val hex = "0123456789ABCDEF"
+        val out = StringBuilder(raw.length)
+        for (ch in raw) {
+            val code = ch.code
+            if (code in 0x21..0x7E && ch != '#') {
+                out.append(ch)
+            } else {
+                for (b in ch.toString().toByteArray(Charsets.UTF_8)) {
+                    val value = b.toInt() and 0xFF
+                    out.append('%')
+                    out.append(hex[value ushr 4])
+                    out.append(hex[value and 0xF])
+                }
+            }
+        }
+        return out.toString()
+    }
 
     private fun portOf(url: URL): Int = if (url.port == -1) 443 else url.port
 

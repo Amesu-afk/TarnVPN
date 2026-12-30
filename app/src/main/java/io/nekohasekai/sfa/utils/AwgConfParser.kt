@@ -222,7 +222,7 @@ object AwgConfParser {
         )
         val out = mutableListOf<String>()
         for (line in ini.split('\n')) {
-            val match = Regex("^(\\s*DNS\\s*=\\s*)(.*)$", RegexOption.IGNORE_CASE).find(line)
+            val match = DNS_LINE.find(line)
             if (match == null) {
                 out += line
                 continue
@@ -255,13 +255,14 @@ object AwgConfParser {
                     val inflater = Inflater()
                     try {
                         inflater.setInput(bytes, 4, bytes.size - 4)
-                        val out = ByteArrayOutputStream(claimed.coerceAtLeast(64))
+                        val out = ByteArrayOutputStream(minOf(claimed, 64 * 1024).coerceAtLeast(64))
                         val buffer = ByteArray(8192)
                         while (!inflater.finished()) {
                             val count = inflater.inflate(buffer)
                             if (count == 0) {
                                 if (inflater.needsInput() || inflater.needsDictionary()) break
-                                continue
+                                // No progress and no end marker: a malformed stream would spin here.
+                                error("vpn:// payload could not be inflated")
                             }
                             out.write(buffer, 0, count)
                             if (out.size() > MAX_INFLATED) {
@@ -433,6 +434,9 @@ object AwgConfParser {
 
     private fun splitList(value: String?): List<String> = value.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
 
+    private val DNS_LINE = Regex("^(\\s*DNS\\s*=\\s*)(.*)$", RegexOption.IGNORE_CASE)
+    private val WHITESPACE = Regex("\\s+")
+
     private fun withPrefix(address: String): String {
         if (address.contains('/')) return address
         return address + if (address.contains(':')) "/128" else "/32"
@@ -450,7 +454,7 @@ object AwgConfParser {
             if (close > 0) {
                 val host = value.substring(1, close)
                 val port = if (value.startsWith(":", close + 1)) {
-                    value.substring(close + 2).toIntOrNull() ?: DEFAULT_WG_PORT
+                    parseEndpointPort(value.substring(close + 2))
                 } else {
                     DEFAULT_WG_PORT
                 }
@@ -461,10 +465,17 @@ object AwgConfParser {
         val last = value.lastIndexOf(':')
         if (first > 0 && first == last) {
             val host = value.substring(0, last)
-            val port = value.substring(last + 1).toIntOrNull() ?: DEFAULT_WG_PORT
+            val port = parseEndpointPort(value.substring(last + 1))
             return host to port
         }
         return value.removeSurrounding("[", "]") to DEFAULT_WG_PORT
+    }
+
+    private fun parseEndpointPort(raw: String): Int {
+        val port = raw.trim().toIntOrNull()
+            ?: throw IllegalArgumentException("Invalid WireGuard endpoint port: '$raw'")
+        require(port in 1..65535) { "Invalid WireGuard endpoint port: $port" }
+        return port
     }
 
     private fun putKeepalive(target: JSONObject, raw: String?) {
@@ -609,7 +620,7 @@ object AwgConfParser {
     }
 
     private fun decodeBase64Safe(raw: String): ByteArray? {
-        val cleaned = raw.trim().replace(Regex("\\s+"), "")
+        val cleaned = WHITESPACE.replace(raw.trim(), "")
         if (cleaned.isEmpty()) return null
         // URL-safe and standard alphabets, padded and unpadded. Amnezia uses
         // URL-safe without padding; .conf keys use standard base64 with it.

@@ -20,4 +20,15 @@ class TarnSubscriptionSafetyTest {
     fun `permits a partial report that changes no existing profile`() {
         assertFalse(TarnSubscriptionSafety.keepExistingProfiles(missingProfileCount = 0, rejectedLinkCount = 2))
     }
+
+    @Test
+    fun `keeps old profiles when the provider response was truncated`() {
+        assertTrue(
+            TarnSubscriptionSafety.keepExistingProfiles(
+                missingProfileCount = 3,
+                rejectedLinkCount = 0,
+                truncatedCount = 1,
+            ),
+        )
+    }
 }

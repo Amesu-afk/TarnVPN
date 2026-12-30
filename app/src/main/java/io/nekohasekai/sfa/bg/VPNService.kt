@@ -5,7 +5,9 @@ import android.content.pm.PackageManager.NameNotFoundException
 import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.Notification
@@ -13,9 +15,6 @@ import io.nekohasekai.libbox.TunOptions
 import io.nekohasekai.sfa.database.Settings
 import io.nekohasekai.sfa.ktx.toIpPrefix
 import io.nekohasekai.sfa.ktx.toList
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 
 class VPNService :
     VpnService(),
@@ -41,10 +40,13 @@ class VPNService :
     }
 
     override fun onRevoke() {
-        runBlocking {
-            withContext(Dispatchers.Main) {
-                service.onRevoke()
-            }
+        // VpnService delivers onRevoke on the main looper. Blocking this thread with
+        // runBlocking { withContext(Dispatchers.Main) } deadlocked it forever, and the stop
+        // never ran. Handle it inline; fall back to a post only if a vendor calls off-main.
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            service.onRevoke()
+        } else {
+            Handler(Looper.getMainLooper()).post { service.onRevoke() }
         }
     }
 
@@ -137,29 +139,30 @@ class VPNService :
                 }
             }
 
-            val includePackage = options.includePackage
-            if (includePackage.hasNext()) {
+            // VpnService.Builder forbids mixing addAllowedApplication and
+            // addDisallowedApplication. Collect both requests first: an include list is the
+            // stricter per-app mode, so an exclude entry removes that package from the
+            // allowed set instead of triggering UnsupportedOperationException.
+            val requestedInclude = options.includePackage.toList().filter { it.isNotBlank() }
+            val requestedExclude = options.excludePackage.toList().filter { it.isNotBlank() }
+            if (requestedInclude.isNotEmpty()) {
+                val excluded = requestedExclude.toSet()
                 var addedPackageCount = 0
-                while (includePackage.hasNext()) {
+                requestedInclude.distinct().filterNot { it in excluded }.forEach { packageName ->
                     try {
-                        val nextPackage = includePackage.next()
-                        builder.addAllowedApplication(nextPackage)
+                        builder.addAllowedApplication(packageName)
                         addedPackageCount++
-                        Log.d("VPNService", "addAllowedApplication: $nextPackage")
+                        Log.d("VPNService", "addAllowedApplication: $packageName")
                     } catch (e: NameNotFoundException) {
                         Log.e("VPNService", "addAllowedApplication failed", e)
                     }
                 }
                 VpnIncludeApplications.validate(hasRequestedPackages = true, addedPackageCount = addedPackageCount)
-            }
-
-            val excludePackage = options.excludePackage
-            if (excludePackage.hasNext()) {
-                while (excludePackage.hasNext()) {
+            } else if (requestedExclude.isNotEmpty()) {
+                requestedExclude.distinct().forEach { packageName ->
                     try {
-                        val nextPackage = excludePackage.next()
-                        builder.addDisallowedApplication(nextPackage)
-                        Log.d("VPNService", "addDisallowedApplication: $nextPackage")
+                        builder.addDisallowedApplication(packageName)
+                        Log.d("VPNService", "addDisallowedApplication: $packageName")
                     } catch (e: NameNotFoundException) {
                         Log.e("VPNService", "addDisallowedApplication failed", e)
                     }

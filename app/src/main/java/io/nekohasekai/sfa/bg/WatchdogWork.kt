@@ -55,11 +55,11 @@ class WatchdogWork {
 
         /**
          * Waiting for [BoxService.start] to accept the request covers the network barrier's
-         * own 15 s ceiling; the settle window then lets the service move Starting -> Started
-         * before we claim it is back.
+         * own 15 s ceiling; the settle window covers a slow olcRTC provider (waitReady up to
+         * 60 s) plus the Russian list refresh before we claim the restore failed.
          */
         private const val START_REQUEST_TIMEOUT_MS = 20_000L
-        private const val START_SETTLE_TIMEOUT_MS = 30_000L
+        private const val START_SETTLE_TIMEOUT_MS = 90_000L
         private const val STATUS_POLL_MS = 250L
         private const val SETTINGS_CHECK_MS = 1_000L
 
@@ -175,6 +175,7 @@ class WatchdogWork {
                 .setStyle(NotificationCompat.BigTextStyle().bigText(context.getString(bodyRes)))
                 .setCategory(NotificationCompat.CATEGORY_EVENT)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setOnlyAlertOnce(true)
                 .setAutoCancel(true)
                 .setContentIntent(
                     PendingIntent.getActivity(

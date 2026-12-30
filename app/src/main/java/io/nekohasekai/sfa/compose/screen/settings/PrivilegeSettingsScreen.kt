@@ -454,6 +454,10 @@ fun PrivilegeSettingsScreen(navController: NavController, serviceStatus: Status 
                                 if (!exportBase.exists()) {
                                     exportBase.mkdirs()
                                 }
+                                val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+                                exportBase.listFiles()?.forEach { old ->
+                                    if (old.lastModified() < cutoff) runCatching { old.delete() }
+                                }
                                 val timestamp =
                                     SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                                 val outZip = File(exportBase, "sing-box-lsposed-debug-$timestamp.zip")

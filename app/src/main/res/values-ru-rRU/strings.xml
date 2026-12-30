@@ -370,6 +370,7 @@
     <string name="error_start_command_server">Запуск сервера команд</string>
     <string name="error_create_service">Создание службы</string>
     <string name="error_start_service">Запуск службы</string>
+    <string name="error_wifi_state_unavailable">Этот профиль требует Wi-Fi SSID/BSSID, но TarnVPN не запрашивает доступ к геолокации. Уберите wifi_ssid/wifi_bssid из профиля.</string>
     <string name="error_deprecated_warning">Предупреждение об устаревании</string>
     <string name="error_deprecated_documentation">Документация</string>
     <string name="file_manager_missing">На Вашем устройстве отсутствует стандартный файловый менеджер Android. Установите, например, Material Files.</string>

@@ -360,6 +360,7 @@
     <string name="error_start_command_server">啟動命令伺服器</string>
     <string name="error_create_service">建立服務</string>
     <string name="error_start_service">啟動服務</string>
+    <string name="error_wifi_state_unavailable">此設定檔要求 Wi-Fi SSID/BSSID，但 TarnVPN 不會要求位置權限。請從設定檔中移除 wifi_ssid/wifi_bssid。</string>
     <string name="error_deprecated_warning">棄用警告</string>
     <string name="error_deprecated_documentation">文件</string>
     <string name="file_manager_missing">您的裝置缺少 Android 標準檔案選擇器，請安裝一個，例如 Material Files。</string>

@@ -32,18 +32,24 @@ class TarnDnsViewModel : ViewModel() {
     }
 
     fun probeAll() {
-        val status = BoxService.tunnelStatus
-        if (status != null && status != Status.Stopped) return
         val options = _uiState.value.options
         // byId() falls back to DEFAULT when no valid custom address is saved — the id
         // check is what tells "a real custom entry" apart from that fallback.
         val custom = TarnDns.byId(TarnDns.CUSTOM_ID).takeIf { it.id == TarnDns.CUSTOM_ID }
+        val allOptions = options + listOfNotNull(custom)
 
-        val probing = options.associate { o -> o.id to Latency.Probing } +
-            listOfNotNull(custom?.let { it.id to Latency.Probing })
+        val status = BoxService.tunnelStatus
+        if (status != null && status != Status.Stopped) {
+            // Direct TCP probing is unavailable while the tunnel captures traffic. Show
+            // "unavailable" instead of an endless "probing" spinner on every resolver.
+            _uiState.update { it.copy(pings = allOptions.associate { o -> o.id to Latency.Unknown }) }
+            return
+        }
+
+        val probing = allOptions.associate { o -> o.id to Latency.Probing }
         _uiState.update { it.copy(pings = probing) }
 
-        (options + listOfNotNull(custom)).forEach { option ->
+        allOptions.forEach { option ->
             viewModelScope.launch {
                 val millis = TarnDns.probe(option)
                 val latency = millis?.let { Latency.Ok(it) } ?: Latency.Unreachable

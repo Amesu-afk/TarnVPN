@@ -55,54 +55,66 @@ data class TarnServersUiState(
     val fullTestNotice: String? = null,
     val suggestedTcpFailoverProfileId: Long? = null,
 ) {
-    /**
-     * The countries present across all loaded servers, most-populated first, for the chip row.
-     * Independent of the search box and the recommended toggle so the chips don't shuffle as the
-     * user types or stars a server.
-     */
-    val countryOptions: List<TarnCountryOption>
-        get() = servers
+    private val countryOptionsCache = lazy {
+        servers
             .mapNotNull { it.countryCode }
             .groupingBy { it }
             .eachCount()
             .map { (code, count) -> TarnCountryOption(code, regionalFlag(code), count) }
             .sortedWith(compareByDescending<TarnCountryOption> { it.count }.thenBy { it.code })
+    }
+
+    /**
+     * The countries present across all loaded servers, most-populated first, for the chip row.
+     * Independent of the search box and the recommended toggle so the chips don't shuffle as the
+     * user types or stars a server. Computed once per immutable state snapshot.
+     */
+    val countryOptions: List<TarnCountryOption>
+        get() = countryOptionsCache.value
+
+    private val visibleServersCache = lazy {
+        val trimmed = query.trim()
+        val matched = servers.filter { server ->
+            trimmed.isEmpty() ||
+                server.displayName.contains(trimmed, ignoreCase = true) ||
+                server.tag.contains(trimmed, ignoreCase = true)
+        }
+        val scoped = when {
+            // A chosen country shows every server there, sorted by speed — the recommended
+            // shortlist would otherwise hide the slower ones the user is trying to browse.
+            // During a search the chip row is hidden, so the filter must not keep narrowing
+            // results out of sight.
+            countryFilter != null && trimmed.isEmpty() -> matched.filter { it.countryCode == countryFilter }
+            // "Recommended" means starred or known-reachable. While probes are still in
+            // flight that set can be empty, so fall back to everything rather than
+            // flashing an empty screen at the user.
+            recommendedOnly && trimmed.isEmpty() -> {
+                val shortlist = matched.filter {
+                    favourites.contains(it.profileId) || latencyOf(it) != null
+                }
+                shortlist.ifEmpty { matched }
+            }
+            else -> matched
+        }
+        // Starred first, then quickest, then unmeasured, then alphabetical.
+        scoped.sortedWith(
+            compareByDescending<ServerEntry> { favourites.contains(it.profileId) }
+                .thenBy { latencyOf(it) ?: Int.MAX_VALUE }
+                .thenBy { it.displayName },
+        )
+    }
 
     /** Rows after the tab, the country chip, the search box and the sort have all had their say. */
     val visibleServers: List<ServerEntry>
-        get() {
-            val trimmed = query.trim()
-            val matched = servers.filter { server ->
-                trimmed.isEmpty() ||
-                    server.displayName.contains(trimmed, ignoreCase = true) ||
-                    server.tag.contains(trimmed, ignoreCase = true)
-            }
-            val scoped = when {
-                // A chosen country shows every server there, sorted by speed — the recommended
-                // shortlist would otherwise hide the slower ones the user is trying to browse.
-                countryFilter != null -> matched.filter { it.countryCode == countryFilter }
-                // "Recommended" means starred or known-reachable. While probes are still in
-                // flight that set can be empty, so fall back to everything rather than
-                // flashing an empty screen at the user.
-                recommendedOnly && trimmed.isEmpty() -> {
-                    val shortlist = matched.filter {
-                        favourites.contains(it.profileId) || latencyOf(it) != null
-                    }
-                    shortlist.ifEmpty { matched }
-                }
-                else -> matched
-            }
-            // Starred first, then quickest, then unmeasured, then alphabetical.
-            return scoped.sortedWith(
-                compareByDescending<ServerEntry> { favourites.contains(it.profileId) }
-                    .thenBy { latencyOf(it) ?: Int.MAX_VALUE }
-                    .thenBy { it.displayName },
-            )
-        }
+        get() = visibleServersCache.value
+
+    private val fastestReachableCache = lazy {
+        servers.filter { latencyOf(it) != null }.minByOrNull { latencyOf(it)!! }
+    }
 
     /** The reachable server with the lowest measured ping, or null while nothing is known yet. */
     val fastestReachable: ServerEntry?
-        get() = servers.filter { latencyOf(it) != null }.minByOrNull { latencyOf(it)!! }
+        get() = fastestReachableCache.value
 
     val suggestedTcpFailover: ServerEntry?
         get() = suggestedTcpFailoverProfileId?.let { id -> servers.firstOrNull { it.profileId == id } }
@@ -116,13 +128,17 @@ class TarnServersViewModel : ViewModel() {
 
     private val profilesChanged: () -> Unit = { refresh() }
     private var probeJob: Job? = null
+    private var screenVisible = false
+    private var lastProbedSignature: String? = null
     private var fullTestJob: Job? = null
     private var fullTestSession: TarnFullTestSession? = null
     private var fullTestGeneration = 0L
 
     init {
         _uiState.update { it.copy(favourites = readFavourites()) }
-        refresh()
+        // Do not ping every server while the app is still on the dashboard: the server list is
+        // what needs the numbers, and the first frame stays free of background network work.
+        refresh(probe = false)
         ProfileManager.registerCallback(profilesChanged)
     }
 
@@ -137,6 +153,17 @@ class TarnServersViewModel : ViewModel() {
         super.onCleared()
     }
 
+    /** Called from the servers route lifecycle; starts probing only once the list is visible. */
+    fun setScreenVisible(visible: Boolean) {
+        screenVisible = visible
+        if (visible) probeAll()
+    }
+
+    /** Re-measure after the tunnel comes up or goes down, but only while the list is on screen. */
+    fun onServiceStatusChanged() {
+        if (screenVisible) probeAll(force = true)
+    }
+
     fun refresh(probe: Boolean = true) {
         viewModelScope.launch {
             _uiState.update { it.copy(loading = true) }
@@ -146,10 +173,13 @@ class TarnServersViewModel : ViewModel() {
                     servers = servers,
                     loading = false,
                     // Drop readings for profiles that no longer exist. A refresh may also
-                    // rewrite a profile in place (same id, new endpoint), so old full-test
-                    // results and failover suggestions must never survive it.
+                    // rewrite a profile in place (same id, new endpoint), so stale failover
+                    // suggestions must never survive it.
                     latencies = state.latencies.filterKeys { id -> servers.any { it.profileId == id } },
-                    fullTests = emptyMap(),
+                    // Keep completed full-test results for profiles that still exist; an
+                    // unrelated subscription import or auto-update callback used to wipe the
+                    // result the user was reading. Removed profiles are dropped.
+                    fullTests = state.fullTests.filterKeys { id -> servers.any { it.profileId == id } },
                     suggestedTcpFailoverProfileId = null,
                     // Clear a country filter whose last server just went away, or it would show
                     // an empty list with no obvious way back.
@@ -157,7 +187,7 @@ class TarnServersViewModel : ViewModel() {
                         ?.takeIf { code -> servers.any { it.countryCode == code } },
                 )
             }
-            if (probe) probeAll()
+            if (probe && screenVisible) probeAll()
         }
     }
 
@@ -170,17 +200,43 @@ class TarnServersViewModel : ViewModel() {
      * `_uiState.update` — the blocking connect it left in the IO pool just has its result dropped
      * at the `withContext` boundary.
      */
-    fun probeAll() {
+    fun probeAll(force: Boolean = false) {
         val status = BoxService.tunnelStatus
-        if (status != null && status != Status.Stopped) return
-        val servers = _uiState.value.servers
-        probeJob?.cancel()
-        if (servers.isEmpty()) {
+        if (status != null && status != Status.Stopped) {
+            // Probing needs a direct TCP handshake. Cancel whatever is still in flight and
+            // turn unfinished rows into "unknown" instead of publishing a false "unreachable"
+            // for every server that had not answered yet.
+            probeJob?.cancel()
             probeJob = null
+            lastProbedSignature = null
+            _uiState.update { state ->
+                state.copy(
+                    latencies = state.latencies.mapValues { (_, latency) ->
+                        if (latency == Latency.Probing) Latency.Unknown else latency
+                    },
+                )
+            }
             return
         }
-        _uiState.update { state ->
-            state.copy(
+        val servers = _uiState.value.servers
+        if (servers.isEmpty()) {
+            probeJob?.cancel()
+            probeJob = null
+            lastProbedSignature = null
+            return
+        }
+        val signature = servers.joinToString("\n") { "${it.profileId}|${it.host}|${it.port}|${it.protocol}" }
+        val state = _uiState.value
+        val allMeasured = servers.all { server ->
+            val latency = state.latencies[server.profileId]
+            latency != null && latency != Latency.Probing
+        }
+        // Re-entering the screen with the exact same endpoints must reuse the finished
+        // numbers; a changed endpoint or new profile changes the signature and probes again.
+        if (!force && signature == lastProbedSignature && (probeJob?.isActive == true || allMeasured)) return
+        probeJob?.cancel()
+        _uiState.update { current ->
+            current.copy(
                 latencies = servers.associate {
                     it.profileId to if (it.protocol == "olcrtc" || it.protocol == "wireguard") {
                         Latency.Unknown
@@ -190,6 +246,7 @@ class TarnServersViewModel : ViewModel() {
                 },
             )
         }
+        lastProbedSignature = signature
         probeJob = viewModelScope.launch {
             val semaphore = Semaphore(12)
             val results = servers.filter { it.protocol != "olcrtc" && it.protocol != "wireguard" }.map { server ->

@@ -1,6 +1,5 @@
 package io.nekohasekai.sfa.compose.screen.log
 
-import android.content.ClipData
 import android.content.Intent
 import android.os.Build
 import android.widget.Toast
@@ -90,7 +89,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
-import io.nekohasekai.sfa.Application
 import io.nekohasekai.sfa.R
 import io.nekohasekai.sfa.compat.WindowSizeClassCompat
 import io.nekohasekai.sfa.compat.isWidthAtLeastBreakpointCompat
@@ -98,6 +96,7 @@ import io.nekohasekai.sfa.compose.component.RemoteControlMenuItems
 import io.nekohasekai.sfa.compose.component.rememberRemoteServers
 import io.nekohasekai.sfa.compose.topbar.OverrideTopBar
 import io.nekohasekai.sfa.constant.Status
+import io.nekohasekai.sfa.ktx.copySensitiveText
 import io.nekohasekai.sfa.utils.RemoteControlManager
 import java.io.File
 import java.text.SimpleDateFormat
@@ -327,8 +326,7 @@ fun LogScreen(
                                     val selectedText = resolvedViewModel.getSelectedLogsText()
                                     if (selectedText.isNotEmpty()) {
                                         val clipLabel = resolvedTitle
-                                        val clip = ClipData.newPlainText(clipLabel, selectedText)
-                                        Application.clipboard.setPrimaryClip(clip)
+                                        copySensitiveText(selectedText, clipLabel)
                                         Toast.makeText(
                                             context,
                                             copiedToClipboard,
@@ -704,9 +702,7 @@ fun LogScreen(
                         onClick = {
                             val logsText = resolvedViewModel.getAllLogsText()
                             if (logsText.isNotEmpty()) {
-                                val clip =
-                                    ClipData.newPlainText(resolvedTitle, logsText)
-                                Application.clipboard.setPrimaryClip(clip)
+                                copySensitiveText(logsText, resolvedTitle)
                                 Toast.makeText(
                                     context,
                                     logsCopiedToClipboard,
@@ -768,6 +764,10 @@ fun LogScreen(
                                 try {
                                     val logsDir =
                                         File(context.cacheDir, "logs").also { it.mkdirs() }
+                                    val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+                                    logsDir.listFiles()?.forEach { old ->
+                                        if (old.lastModified() < cutoff) runCatching { old.delete() }
+                                    }
                                     val timestamp =
                                         SimpleDateFormat(
                                             "yyyyMMdd_HHmmss",

@@ -155,6 +155,24 @@ class ConfigRedactionTest {
     }
 
     @Test
+    fun `share links and bare header arrays are redacted`() {
+        val log = ConfigRedaction.redactLogText(
+            "dial vless://uuid-secret@example.com:443?security=tls#node and trojan://pass-secret@host:443 failed",
+        )
+        assertFalse(log.contains("uuid-secret"))
+        assertFalse(log.contains("pass-secret"))
+        assertTrue(log.contains("vless://redacted"))
+        assertTrue(log.contains("trojan://redacted"))
+
+        val redacted = ConfigRedaction.redactConfig(
+            """{"tls":{"headers":["Bearer header-secret","plain-secret"]},"outbounds":[{"transport":{"headers":["X-secret"]}}]}""",
+        )
+        assertFalse(redacted.contains("header-secret"))
+        assertFalse(redacted.contains("plain-secret"))
+        assertFalse(redacted.contains("X-secret"))
+    }
+
+    @Test
     fun `go log in a report is scrubbed even when the config was already redacted`() {
         val reportDir = temporaryFolder.newFolder("report")
         ConfigRedaction.writeRedactedConfig(reportDir, """{"outbounds":[{"uuid":"live-secret"}]}""")

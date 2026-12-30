@@ -70,9 +70,9 @@ object VlessImporter {
      * 21 — a subscription's IPv4/IPv6 profile pair merges into one dual-stack outbound
      *     dialed by a local hosts name resolving to both addresses, IPv6 first.
      */
-    const val CONFIG_GENERATION = 21
+    const val CONFIG_GENERATION = 22
 
-    private data class ConnectionConfigSettings(
+    internal data class ConnectionConfigSettings(
         val dnsOption: DnsOption,
         val dnsProtection: Boolean,
         val legacyIpv6Enabled: Boolean,
@@ -91,9 +91,12 @@ object VlessImporter {
         val recordFragment: Boolean,
         val tlsFingerprint: String,
         val dualStackEnabled: Boolean,
-    )
+    ) {
+        /** Computed once per settings snapshot, not once per server in a subscription batch. */
+        val directSuffixList: List<String> = directSuffixes(ruDirect, remoteDirectDomains, directDomains)
+    }
 
-    private fun currentConnectionConfigSettings() = ConnectionConfigSettings(
+    internal fun currentConnectionConfigSettings() = ConnectionConfigSettings(
         dnsOption = TarnDns.byId(Settings.tarnDnsProvider),
         dnsProtection = Settings.tarnDnsProtection,
         legacyIpv6Enabled = Settings.tarnIpv6Enabled,
@@ -173,9 +176,8 @@ object VlessImporter {
         val issues: List<ImportIssue>,
         val isSubscription: Boolean,
         val truncatedCount: Int = 0,
-    ) {
-        val rejectedCount: Int get() = issues.size
-    }
+        val rejectedCount: Int = issues.size,
+    )
 
     private data class ParsedServerBatch(
         val servers: List<ProxyUriParser.ParsedOutbound>,
@@ -183,6 +185,7 @@ object VlessImporter {
         val issues: List<ImportIssue>,
         val isSubscription: Boolean,
         val truncatedCount: Int = 0,
+        val rejectedCount: Int = issues.size,
     )
 
     /** Lightweight parser report for tests and future import UI; it does not touch Settings. */
@@ -215,6 +218,7 @@ object VlessImporter {
             issues = parsed.issues,
             isSubscription = parsed.isSubscription,
             truncatedCount = parsed.truncatedCount,
+            rejectedCount = parsed.rejectedCount,
         )
     }
 
@@ -279,6 +283,13 @@ object VlessImporter {
             val v6 = indices.firstOrNull { family(servers[it]) == "v6" } ?: continue
             val v4Server = servers[v4]
             val v6Server = servers[v6]
+            // A sing-box JSON import stores its original source as JSON; appending
+            // ?tarn_alt_ip= to that string produces invalid JSON and breaks rebuild/share.
+            if (SingBoxConfigParser.isSource(v4Server.sourceUri) ||
+                SingBoxConfigParser.isSource(v6Server.sourceUri)
+            ) {
+                continue
+            }
             // A profile that already carries a marker is a merged profile rebuilding from
             // its stored URI; stacking a second pair on it would lose the first alternative.
             if (v4Server.json.optString("_tarnDualAlt").isNotBlank() ||
@@ -325,15 +336,23 @@ object VlessImporter {
      * signature — that is what used to make a toggle silently no-op on older profiles and
      * force a delete-and-re-add. Returns null if the URI no longer parses.
      */
-    fun rebuildConfig(sourceUri: String): String? = runCatching {
-        val settings = currentConnectionConfigSettings()
+    fun rebuildConfig(sourceUri: String): String? = rebuildConfig(sourceUri, currentConnectionConfigSettings())
+
+    /**
+     * Same as [rebuildConfig] but reuses a settings snapshot. Repatch runs this per profile;
+     * re-reading ~18 settings for every server turned one toggle into thousands of queries.
+     */
+    internal fun rebuildConfig(sourceUri: String, settings: ConnectionConfigSettings): String? = runCatching {
         if (SingBoxConfigParser.isSource(sourceUri)) {
             val parsed = checkNotNull(SingBoxConfigParser.parseSource(sourceUri))
             buildConfig(listOf(parsed), settings)
         } else if (AwgConfParser.isAwgInput(sourceUri)) {
             buildConfig(AwgConfParser.parse(sourceUri), settings)
         } else {
-            buildConfig(listOf(ProxyUriParser.parse(sourceUri, settings.fragmentEnabled)), settings)
+            buildConfig(
+                listOf(ProxyUriParser.parse(sourceUri, settings.fragmentEnabled, allowTarnDualAlt = true)),
+                settings,
+            )
         }
     }.getOrNull()
 
@@ -343,6 +362,11 @@ object VlessImporter {
         fragmentEnabled: Boolean,
     ): ParsedServerBatch {
         val t = input.trim()
+        // Every entry point is bounded: a single huge vmess:// link used to reach the
+        // base64 decoder without ever passing through parseSubscriptionBody's limit.
+        require(t.length <= MAX_SUBSCRIPTION_CHARS) {
+            "Subscription is too large (max $MAX_SUBSCRIPTION_CHARS characters)"
+        }
         return when {
             // A single share link is one line; a multi-line blob that starts with
             // `vless://` is a link list and must go through the subscription parser
@@ -374,6 +398,12 @@ object VlessImporter {
 
     private const val MAX_SUBSCRIPTION_CHARS = 8_388_608
 
+    /** Rejections exposed as objects; the total count is tracked even beyond this. */
+    private const val MAX_REPORTED_ISSUES = 4096
+
+    /** A response with more lines than this is a hostile/malformed blob, not a server list. */
+    private const val MAX_SUBSCRIPTION_ENTRIES = 4096
+
     /** Visible to tests and the import UI copy: subscriptions are truncated, not refused. */
     internal const val MAX_SUBSCRIPTION_SERVERS = 128
 
@@ -393,12 +423,14 @@ object VlessImporter {
             val config = SingBoxConfigParser.parse(body)
             if (config.servers.isNotEmpty()) {
                 val servers = config.servers.take(MAX_SUBSCRIPTION_SERVERS)
+                val allIssues = config.issues.map { ImportIssue(it.source, it.reason) }
                 return ParsedServerBatch(
                     servers = servers,
                     totalEntries = config.servers.size,
-                    issues = config.issues.map { ImportIssue(it.source, it.reason) },
+                    issues = allIssues.take(MAX_REPORTED_ISSUES),
                     isSubscription = true,
                     truncatedCount = maxOf(0, config.servers.size - servers.size),
+                    rejectedCount = allIssues.size,
                 )
             }
             throw UnsupportedSubscriptionFormatException()
@@ -410,10 +442,15 @@ object VlessImporter {
         // refuse to remove a genuinely missing server.
         val parsedByKey = LinkedHashMap<String, ProxyUriParser.ParsedOutbound>()
         val issues = mutableListOf<ImportIssue>()
+        var rejectedCount = 0
+        fun reject(source: String, reason: String) {
+            rejectedCount++
+            if (issues.size < MAX_REPORTED_ISSUES) issues += ImportIssue(source, reason)
+        }
         allEntries.forEach { entry ->
             val awg = AwgConfParser.isAwgInput(entry)
             if (!ProxyUriParser.isSupportedUri(entry) && !awg) {
-                issues += ImportIssue(entry, "Unsupported share-link scheme")
+                reject(entry, "Unsupported share-link scheme")
             } else {
                 runCatching {
                     if (awg) AwgConfParser.parse(entry) else listOf(ProxyUriParser.parse(entry, fragmentEnabled))
@@ -426,9 +463,15 @@ object VlessImporter {
                         }
                     }
                     .onFailure { error ->
-                        issues += ImportIssue(entry, importIssueReason(error))
+                        reject(entry, importIssueReason(error))
                     }
             }
+        }
+        // A provider reply can lose the scheme prefix on one line; that line never reaches
+        // the loop above. Count it as rejected so a partial response cannot be mistaken for
+        // a deliberate deletion during reconciliation.
+        for (line in malformedShareLines(body)) {
+            reject(line, "Malformed share link (missing scheme)")
         }
         val parsedServers = parsedByKey.values.toList()
         val truncatedCount = maxOf(0, parsedServers.size - MAX_SUBSCRIPTION_SERVERS)
@@ -436,7 +479,7 @@ object VlessImporter {
         if (servers.isEmpty()) {
             throw IllegalArgumentException(
                 "Subscription contained no server links we could read. " +
-                    "Response was ${body.length} chars; rejected ${issues.size}/${allEntries.size} entries.",
+                    "Response was ${body.length} chars; rejected $rejectedCount/${allEntries.size} entries.",
             )
         }
         return ParsedServerBatch(
@@ -445,7 +488,32 @@ object VlessImporter {
             issues = issues,
             isSubscription = true,
             truncatedCount = truncatedCount,
+            rejectedCount = rejectedCount,
         )
+    }
+
+    private val DEFACED_LINK = Regex(
+        "^[A-Za-z0-9._~+-]+@(?:\\[[0-9A-Fa-f:]+\\]|[A-Za-z0-9._-]+)(?::\\d{1,5})?(?:[/?#].*)?$",
+    )
+
+    private fun malformedShareLines(body: String): List<String> {
+        val result = mutableListOf<String>()
+        body.lineSequence().take(MAX_SUBSCRIPTION_ENTRIES).forEach { raw ->
+            if (result.size >= MAX_REPORTED_ISSUES) return result
+            val line = raw.trim().removePrefix("\uFEFF")
+            if (line.isEmpty() || line.contains(' ') || SHARE_LINK_PREFIX.matches(line)) return@forEach
+            if (line.startsWith("#") || line.startsWith("//")) return@forEach
+            if (DEFACED_LINK.matches(line)) result += line
+        }
+        return result
+    }
+
+    private fun uniqueServerTag(tag: String, used: MutableSet<String>): String {
+        val base = tag.ifBlank { "server" }
+        if (used.add(base)) return base
+        var index = 2
+        while (!used.add("$base-$index")) index++
+        return "$base-$index"
     }
 
     private fun importIssueReason(error: Throwable): String = error.message?.lineSequence()?.firstOrNull()?.take(180) ?: error.javaClass.simpleName
@@ -516,6 +584,7 @@ object VlessImporter {
         route?.let {
             val existingRules = route.optJSONArray("rules") ?: JSONArray()
             val tunnelDns = usesTunnelDns(dnsRoute, dnsProtection, routeFinal)
+            val wireguardMtu = wireguardEndpointMtu(config)
             route.put(
                 "rules",
                 rebuildRouteRules(
@@ -524,7 +593,9 @@ object VlessImporter {
                     dnsOption = option,
                     blockQuic = blockQuic,
                     routeDnsDirect = !tunnelDns,
-                    sendHostname = sendHostname,
+                    // Same rule as buildConfig: WireGuard endpoints need real addresses, so
+                    // hostname overrides/phone-resolve must be off for them.
+                    sendHostname = sendHostname && wireguardMtu == null,
                     directSuffixes = directSuffixes,
                     phoneResolveServer = phoneResolveServer(tunnelDns, dnsRoute),
                 ),
@@ -931,8 +1002,9 @@ object VlessImporter {
      *   the address family is the server's choice either way — the phone's AAAA answer only
      *   decides which local socket the app opens, and costs a second upstream lookup to do it.
      */
-    private val AAAA_SUPPRESS_SUFFIXES: List<String>
-        get() = (PHONE_RESOLVE_SUFFIXES + MEDIA_CDN_SUFFIXES).distinct()
+    private val AAAA_SUPPRESS_SUFFIXES: List<String> by lazy {
+        (PHONE_RESOLVE_SUFFIXES + MEDIA_CDN_SUFFIXES).distinct()
+    }
 
     /**
      * Sends media-CDN lookups to the off-tunnel `bootstrap` resolver (same provider, same DoH,
@@ -1011,13 +1083,13 @@ object VlessImporter {
      * Overrides which browser the TLS ClientHello imitates, unless the setting is `auto` — in
      * which case whatever the share link asked for is left exactly as it is.
      *
-     * Only touches a `utls` block the parser already built, and only its `fingerprint`: the
-     * import path always emits one, so a missing block means this is not a TLS outbound (or not
-     * ours) and inventing uTLS for it is not this setting's job.
+     * The parser emits a `utls` block for vless/trojan but not for the QUIC TLS block used by
+     * hysteria2/tuic/anytls; create it there too so the Lab choice is not a silent no-op.
      */
     private fun applyTlsFingerprint(tls: JSONObject, fingerprint: String) {
         if (fingerprint == Settings.TLS_FINGERPRINT_AUTO) return
-        tls.optJSONObject("utls")?.put("fingerprint", fingerprint)
+        val utls = tls.optJSONObject("utls") ?: JSONObject().put("enabled", true).also { tls.put("utls", it) }
+        utls.put("fingerprint", fingerprint)
     }
 
     /**
@@ -1174,6 +1246,19 @@ object VlessImporter {
         .put("inbound", JSONArray().put(TUN_INBOUND_TAG))
         .put("domain_suffix", JSONArray().apply { suffixes.forEach(::put) })
         .put("outbound", "direct")
+
+    /**
+     * LAN/private destinations bypass the tunnel only for app traffic captured by the TUN.
+     * The app's own requests arrive through the authenticated loopback app-proxy, where a
+     * private answer would let a hostile subscription redirect this device (not the exit)
+     * to a service on the local network.
+     */
+    private fun ipIsPrivateDirectRule(): JSONObject = JSONObject()
+        .put("inbound", JSONArray().put(TUN_INBOUND_TAG))
+        .put("ip_is_private", true)
+        .put("outbound", "direct")
+
+    private fun isIpIsPrivateDirectRule(rule: JSONObject): Boolean = rule.optBoolean("ip_is_private") && rule.optString("outbound") == "direct"
 
     /**
      * Per-app split tunneling only changes an app's default network; tun0 stays visible
@@ -1613,6 +1698,8 @@ object VlessImporter {
         "ggpht.com",
     )
 
+    private val PHONE_RESOLVE_SUFFIX_SET = PHONE_RESOLVE_SUFFIXES.toSet()
+
     /**
      * Resolves the sniffed name on the phone and leaves the addresses in `DestinationAddresses`,
      * which is what the outbound then dials (`route/conn.go:101` → `DialSerialNetwork` →
@@ -1667,7 +1754,7 @@ object VlessImporter {
         return inbound.length() == 1 && inbound.optString(0) == TUN_INBOUND_TAG
     }
 
-    private fun isGeneratedDestinationRule(rule: JSONObject, generatedDirectSuffixes: Set<String>): Boolean {
+    private fun isGeneratedDestinationRule(rule: JSONObject): Boolean {
         val suffixes = rule.optJSONArray("domain_suffix")?.let { array ->
             (0 until array.length()).map(array::optString).toSet()
         }.orEmpty()
@@ -1676,11 +1763,14 @@ object VlessImporter {
         return when {
             rule.optString("action") == "resolve" &&
                 rule.optString("timeout") == "3s" &&
-                suffixes == PHONE_RESOLVE_SUFFIXES.toSet() &&
+                suffixes == PHONE_RESOLVE_SUFFIX_SET &&
                 (!hasServer || rule.optString("server") == "doh") &&
                 rule.length() == 3 + tunScopeKeys + (if (hasServer) 1 else 0) -> true
+            // Recognise the old direct rule by shape, not by the exact suffix set: after the
+            // user removed a domain from the list, the old rule no longer matched the current
+            // set and stayed in the config, still sending that domain direct.
             rule.length() == 2 + tunScopeKeys && rule.optString("outbound") == "direct" &&
-                suffixes.isNotEmpty() && suffixes == generatedDirectSuffixes -> true
+                suffixes.isNotEmpty() -> true
             else -> false
         }
     }
@@ -1720,7 +1810,8 @@ object VlessImporter {
             if (isQuicRejectRule(rule) ||
                 isDnsDirectRule(rule, oldDohServer) ||
                 isIpv6RejectRule(rule) ||
-                isGeneratedDestinationRule(rule, directSuffixes.toSet())
+                isIpIsPrivateDirectRule(rule) ||
+                isGeneratedDestinationRule(rule)
             ) {
                 continue
             }
@@ -1755,6 +1846,7 @@ object VlessImporter {
             // back out. Sends everything to the server as a name except YouTube, which is
             // resolved here to a v4 address.
             if (sendHostname) add(phoneResolveRule(phoneResolveServer))
+            add(ipIsPrivateDirectRule())
         }
         val insertAt = retained.indexOfFirst { it.optBoolean("ip_is_private") }.let {
             if (it >= 0) it else retained.size
@@ -1859,9 +1951,18 @@ object VlessImporter {
 
     internal fun expandSubscriptionBody(body: String): List<String> {
         val trimmed = body.trim().removePrefix("\uFEFF")
-        fun linesOf(text: String) = text.split('\n', '\r')
+        fun linesOf(text: String) = text.lineSequence()
             .map { it.trim().removePrefix("\uFEFF") }
             .filter { line -> SHARE_LINK_PREFIX.matches(line) }
+            .take(MAX_SUBSCRIPTION_ENTRIES)
+            .toList()
+
+        // The common case is a plain link list: return before paying for four full-body
+        // base64 decodes of up to 8 MiB.
+        val direct = linesOf(trimmed)
+        if (direct.isNotEmpty()) return direct
+        // Base64 never contains ':'; anything else is a malformed list, not an encoded one.
+        if (trimmed.contains(':')) return emptyList()
 
         val candidates = mutableListOf(trimmed)
         // Try base64 variants (standard + url-safe, with/without padding).
@@ -1891,10 +1992,24 @@ object VlessImporter {
     private val SHARE_LINK_PREFIX = Regex("[A-Za-z][A-Za-z0-9+.-]*://.*")
 
     private fun buildConfig(
-        servers: List<ProxyUriParser.ParsedOutbound>,
+        inputServers: List<ProxyUriParser.ParsedOutbound>,
         settings: ConnectionConfigSettings,
     ): String {
-        require(servers.isNotEmpty())
+        require(inputServers.isNotEmpty())
+        // A multi-server config becomes one urltest with every server as an outbound. Two
+        // links with the same #fragment produced duplicate outbound tags and the core rejected
+        // the whole profile; assign unique tags (and clones, since the loop below mutates
+        // each outbound).
+        val servers = if (inputServers.size > 1) {
+            val used = mutableSetOf("direct", "proxy")
+            inputServers.map { server ->
+                val uniqueTag = uniqueServerTag(server.tag, used)
+                val json = JSONObject(server.json.toString()).apply { put("tag", uniqueTag) }
+                ProxyUriParser.ParsedOutbound(uniqueTag, json, server.sourceUri, server.detours)
+            }
+        } else {
+            inputServers
+        }
 
         val effectiveIpStrategy = Settings.effectiveTarnIpStrategy(
             settings.ipStrategy,
@@ -1917,11 +2032,7 @@ object VlessImporter {
             normalizedMtu
         }
         val hasWireguard = wireguardMtu != null
-        val directSuffixes = directSuffixes(
-            settings.ruDirect,
-            settings.remoteDirectDomains,
-            settings.directDomains,
-        )
+        val directSuffixes = settings.directSuffixList
         // Dual-stack profiles (see mergeDualStackPairs) carry their other-family address in
         // _tarnDualAlt. They dial a local hosts name instead of a literal, so the dialer
         // itself races both families (IPv6 first) per connection: on a network where one
@@ -2094,7 +2205,7 @@ object VlessImporter {
                             if (settings.sendHostname && !hasWireguard) {
                                 put(phoneResolveRule(phoneResolveServer(tunnelDns, settings.dnsRoute)))
                             }
-                            put(JSONObject().put("ip_is_private", true).put("outbound", "direct"))
+                            put(ipIsPrivateDirectRule())
                         },
                     )
                     put("final", routeFinal)

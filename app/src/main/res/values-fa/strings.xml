@@ -360,6 +360,7 @@
     <string name="error_start_command_server">شروع سرور فرمان</string>
     <string name="error_create_service">ایجاد سرویس</string>
     <string name="error_start_service">شروع سرویس</string>
+    <string name="error_wifi_state_unavailable">این پروفایل Wi-Fi SSID/BSSID را درخواست می‌کند، اما TarnVPN اجازه دسترسی به موقعیت مکانی را درخواست نمی‌کند. wifi_ssid/wifi_bssid را از پروفایل حذف کنید.</string>
     <string name="error_deprecated_warning">هشدار منسوخ</string>
     <string name="error_deprecated_documentation">مستندات</string>
     <string name="file_manager_missing">دستگاه شما فاقد فایل‌گزین استاندارد Android است، لطفا یکی مثل Material Files نصب کنید.</string>

@@ -67,7 +67,14 @@ class TileService :
     }
 
     private fun toggleService() {
-        when (connection.status) {
+        // After a Stopped callback the binding is released, so connection.status reads as
+        // Stopped even when the service was started again from the app or the watchdog.
+        // The process-wide mirror knows better and prevents a duplicate start.
+        val status =
+            connection.status.takeIf { it != Status.Stopped }
+                ?: BoxService.tunnelStatus
+                ?: connection.status
+        when (status) {
             Status.Stopped -> {
                 serviceStartJob?.cancel()
                 serviceStartJob = BoxService.start(

@@ -109,6 +109,7 @@
     <string name="tarn_direct_domains_invalid">其中没有域名。请输入类似 example.com 的内容。</string>
     <string name="tarn_direct_domains_remove">移除</string>
     <string name="tarn_shield_dns_tunnel">DNS 通过 VPN</string>
+    <string name="tarn_shield_dns_tunnel_auto_desc">自动：视频 CDN 请求直接发出，不经过 VPN</string>
     <string name="tarn_shield_dns_tunnel_desc">开启：DNS 经由隧道，DNS 泄漏测试会显示出口地区，但高负载下解析更慢。关闭：快速直连 DNS（仍加密），但测试会显示你的真实地区。</string>
     <string name="tarn_shield_ipv6">IPv6</string>
     <string name="tarn_shield_ipv6_desc">通过隧道传输 IPv6 流量</string>
@@ -234,6 +235,7 @@
         <item quantity="other">%1$d 天前更新</item>
     </plurals>
     <string name="tarn_update_not_configured">此构建尚未配置更新检查。</string>
+    <string name="tarn_update_vpn_active">请关闭 VPN 以检查更新。</string>
     <string name="tarn_apply_failed">无法将更改应用到正在运行的 VPN。</string>
 
     <string name="tarn_ru_direct_database_updated">俄罗斯服务数据库已更新：%1$d 个域名</string>

@@ -65,6 +65,10 @@ internal fun createShareFile(cacheDir: File, profileId: Long, extension: String)
     require(extension == "bpf" || extension == "json") { "Unsupported share file extension" }
     val directory = File(cacheDir, "share").also { it.mkdirs() }
     val canonicalDirectory = directory.canonicalFile
+    val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+    canonicalDirectory.listFiles()?.forEach { old ->
+        if (old.lastModified() < cutoff) runCatching { old.delete() }
+    }
     val fileId = profileId.takeIf { it > 0 }?.toString() ?: UUID.randomUUID().toString()
     val canonicalFile = File(canonicalDirectory, "$fileId.$extension").canonicalFile
     check(canonicalFile.parentFile == canonicalDirectory) { "Share file escapes cache directory" }

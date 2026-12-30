@@ -38,10 +38,10 @@ object ProxyUriParser {
     /** Every scheme [parse] accepts, for the "did the subscription contain anything" check. */
     fun schemePrefixes(): List<String> = SCHEMES.map { "$it://" }
 
-    fun parse(rawUri: String, fragmentEnabled: Boolean): ParsedOutbound {
+    fun parse(rawUri: String, fragmentEnabled: Boolean, allowTarnDualAlt: Boolean = false): ParsedOutbound {
         val trimmed = normalizedInput(rawUri)
         val parsed = when (trimmed.substringBefore("://", "").lowercase()) {
-            "vless" -> parseVless(trimmed, fragmentEnabled)
+            "vless" -> parseVless(trimmed, fragmentEnabled, allowTarnDualAlt)
             "trojan" -> parseTrojan(trimmed, fragmentEnabled)
             "ss" -> parseShadowsocks(trimmed)
             "vmess" -> parseVMess(trimmed, fragmentEnabled)
@@ -78,18 +78,31 @@ object ProxyUriParser {
 
     /** "v4"/"v6" for IP literals, null for hostnames. Brackets are stripped by Uri.host. */
     internal fun addressFamily(address: String): String? = when {
-        address.contains(':') -> "v6"
-        IPV4_LITERAL.matches(address) -> "v4"
+        isValidIpv6Literal(address) -> "v6"
+        isValidIpv4Literal(address) -> "v4"
         else -> null
     }
 
     internal fun isIpLiteral(address: String): Boolean = addressFamily(address) != null
 
     private val IPV4_LITERAL = Regex("""^(\d{1,3}\.){3}\d{1,3}$""")
+    private val IPV6_LITERAL = Regex("""^[0-9A-Fa-f:.]+$""")
+
+    internal fun isValidIpv4Literal(address: String): Boolean {
+        if (!IPV4_LITERAL.matches(address)) return false
+        return address.split('.').all { part -> part.toIntOrNull() in 0..255 }
+    }
+
+    internal fun isValidIpv6Literal(address: String): Boolean {
+        if (!address.contains(':')) return false
+        val bare = address.removeSurrounding("[", "]")
+        if (!IPV6_LITERAL.matches(bare)) return false
+        return runCatching { java.net.InetAddress.getByName(bare).address.size == 16 }.getOrDefault(false)
+    }
 
     // ---- vless ------------------------------------------------------------------------
 
-    private fun parseVless(rawUri: String, fragmentEnabled: Boolean): ParsedOutbound {
+    private fun parseVless(rawUri: String, fragmentEnabled: Boolean, allowTarnDualAlt: Boolean): ParsedOutbound {
         val uri = Uri.parse(rawUri)
         val userInfo = uri.userInfo ?: throw IllegalArgumentException("Missing UUID in vless URL")
         // Android's Uri keeps the brackets of an IPv6 literal; sing-box's `server` wants the
@@ -123,13 +136,15 @@ object ProxyUriParser {
             // import exactly: dropping it makes the profile look valid and then fail only
             // after the transport has connected.
             encryption?.let { put("encryption", it) }
-            // Tarn dual-stack marker: the paired address of the other family, written into
-            // merged profiles' source URIs by VlessImporter.mergeDualStackPairs so a rebuild
-            // from source regenerates the dual-stack outbound. buildConfig consumes and
-            // strips it; it must never reach the core (unknown outbound field).
-            queryValue(q, "tarn_alt_ip")?.trim()?.takeIf { it.isNotBlank() }?.let { alt ->
-                if (isIpLiteral(alt) && addressFamily(alt) != addressFamily(host)) {
-                    put("_tarnDualAlt", alt)
+            // Tarn dual-stack marker: the paired address of the other family is only trusted
+            // when rebuilding an already-stored profile sidecar. A user-supplied link must not
+            // be able to inject an extra destination into hosts/route_exclude_address; its
+            // marker is ignored below and stripped from the stored source URI.
+            if (allowTarnDualAlt) {
+                queryValue(q, "tarn_alt_ip")?.trim()?.takeIf { it.isNotBlank() }?.let { alt ->
+                    if (isIpLiteral(alt) && addressFamily(alt) != addressFamily(host)) {
+                        put("_tarnDualAlt", alt)
+                    }
                 }
             }
             queryValue(q, "packet_encoding", "packetEncoding")
@@ -141,7 +156,33 @@ object ProxyUriParser {
         }
         streamTls(q, host, queryValue(q, "security") ?: "none", fragmentEnabled)?.let { outbound.put("tls", it) }
         streamTransport(q, transportType)?.let { outbound.put("transport", it) }
-        return ParsedOutbound(tag, outbound, rawUri)
+        return ParsedOutbound(
+            tag,
+            outbound,
+            if (allowTarnDualAlt) rawUri else stripQueryParam(rawUri, "tarn_alt_ip"),
+        )
+    }
+
+    /**
+     * Removes one query parameter (case/fold-insensitive, matching [queryValue]) while keeping
+     * the rest of the URI and the `#fragment` byte-for-byte intact. Used to scrub app-only
+     * markers before a user link is stored as a profile's source sidecar.
+     */
+    private fun stripQueryParam(rawUri: String, name: String): String {
+        val hashIndex = rawUri.indexOf('#')
+        val beforeFragment = if (hashIndex >= 0) rawUri.substring(0, hashIndex) else rawUri
+        val fragment = if (hashIndex >= 0) rawUri.substring(hashIndex) else ""
+        val queryStart = beforeFragment.indexOf('?')
+        if (queryStart < 0) return rawUri
+        val pairs = beforeFragment.substring(queryStart + 1).split('&')
+        val wanted = foldKey(name)
+        val kept = pairs.filterNot { part ->
+            foldKey(Uri.decode(part.substringBefore('='))) == wanted
+        }
+        if (kept.size == pairs.size) return rawUri
+        val base = beforeFragment.substring(0, queryStart)
+        val query = if (kept.isEmpty()) "" else "?" + kept.joinToString("&")
+        return base + query + fragment
     }
 
     // ---- trojan -----------------------------------------------------------------------
@@ -150,7 +191,8 @@ object ProxyUriParser {
         val uri = Uri.parse(rawUri)
         val password = uri.userInfo?.let(Uri::decode)
             ?: throw IllegalArgumentException("Missing password in trojan URL")
-        val host = uri.host ?: throw IllegalArgumentException("Missing host in trojan URL")
+        val host = (uri.host ?: throw IllegalArgumentException("Missing host in trojan URL"))
+            .removeSurrounding("[", "]")
         val port = portFromUri(rawUri, defaultPort = 443)
         val tag = displayTag(uri, host, port)
         val q = parseQuery(uri.query.orEmpty())
@@ -196,7 +238,9 @@ object ProxyUriParser {
             val credentials = if (rawCredentials.contains(':')) {
                 Uri.decode(rawCredentials)
             } else {
-                decodeBase64(rawCredentials) ?: throw IllegalArgumentException("Malformed ss URL")
+                // SIP002 generators percent-encode the base64 padding in userinfo
+                // (`...%3D@host`); decode first or the decoder sees garbage after the payload.
+                decodeBase64(Uri.decode(rawCredentials)) ?: throw IllegalArgumentException("Malformed ss URL")
             }
             method = credentials.substringBefore(':')
             password = credentials.substringAfter(':', "")
@@ -205,7 +249,7 @@ object ProxyUriParser {
             host = parsedHost
             port = parsedPort
         } else {
-            val decoded = decodeBase64(withoutQuery)
+            val decoded = decodeBase64(Uri.decode(withoutQuery))
                 ?: throw IllegalArgumentException("Malformed ss URL")
             method = decoded.substringBefore(':')
             val rest = decoded.substringAfter(':', "")
@@ -286,7 +330,8 @@ object ProxyUriParser {
 
     private fun parseHysteria2(rawUri: String): ParsedOutbound {
         val uri = Uri.parse(rawUri)
-        val host = uri.host ?: throw IllegalArgumentException("Missing host in hysteria2 URL")
+        val host = (uri.host ?: throw IllegalArgumentException("Missing host in hysteria2 URL"))
+            .removeSurrounding("[", "]")
         val port = portFromUri(rawUri, defaultPort = 443)
         val tag = displayTag(uri, host, port)
         val q = parseQuery(uri.query.orEmpty())
@@ -320,7 +365,8 @@ object ProxyUriParser {
 
     private fun parseTuic(rawUri: String): ParsedOutbound {
         val uri = Uri.parse(rawUri)
-        val host = uri.host ?: throw IllegalArgumentException("Missing host in tuic URL")
+        val host = (uri.host ?: throw IllegalArgumentException("Missing host in tuic URL"))
+            .removeSurrounding("[", "]")
         val port = portFromUri(rawUri, defaultPort = 443)
         val tag = displayTag(uri, host, port)
         val q = parseQuery(uri.query.orEmpty())
@@ -351,7 +397,8 @@ object ProxyUriParser {
 
     private fun parseAnyTLS(rawUri: String): ParsedOutbound {
         val uri = Uri.parse(rawUri)
-        val host = uri.host ?: throw IllegalArgumentException("Missing host in anytls URL")
+        val host = (uri.host ?: throw IllegalArgumentException("Missing host in anytls URL"))
+            .removeSurrounding("[", "]")
         val port = portFromUri(rawUri, defaultPort = 443)
         val tag = displayTag(uri, host, port)
         val q = parseQuery(uri.query.orEmpty())
@@ -394,7 +441,7 @@ object ProxyUriParser {
 
     /** The uTLS fingerprints the core's ClientHello switch knows (common/tls/utls_client.go). */
     private val UTLS_FINGERPRINTS = setOf(
-        "chrome", "chrome_155", "chrome_psk", "chrome_psk_shuffle", "chrome_padding_psk_shuffle",
+        "chrome", "chrome_psk", "chrome_psk_shuffle", "chrome_padding_psk_shuffle",
         "chrome_pq", "chrome_pq_psk", "firefox", "edge", "safari", "360", "qq", "ios", "android",
         "random", "randomized",
     )
@@ -415,14 +462,17 @@ object ProxyUriParser {
             put("server_name", queryValue(q, "sni", "host") ?: host)
             // `insecure`/`allowInsecure` from the link is intentionally dropped — see quicTls.
             alpnArray(queryValue(q, "alpn"))?.let { put("alpn", it) }
-            // uTLS fingerprints the ClientHello; a fingerprint the core does not know (Xray's
-            // "unsafe", a provider typo) must not fail the whole profile with "unknown uTLS
-            // fingerprint". The nearest valid meaning is no uTLS block — a plain hello.
+            // uTLS fingerprints the ClientHello. A fingerprint the core does not know (Xray's
+            // "unsafe", a provider typo such as "hellofirefox_120") must not fail the whole
+            // profile. For plain TLS a missing uTLS block means a plain hello; Reality requires
+            // uTLS, so an unsupported/missing fingerprint falls back to the core's default
+            // ("chrome") instead of producing a config that `checkConfig` rejects.
             val fpValue = queryValue(q, "fp")
             val fingerprint = when {
                 fpValue.isNullOrBlank() -> "chrome" // the app's default, unchanged
                 fpValue.lowercase() in UTLS_FINGERPRINTS -> fpValue.lowercase()
-                else -> null // unknown fingerprint: plain hello instead of a dead profile
+                normalized == "reality" -> "chrome"
+                else -> null // plain TLS: plain hello instead of a dead profile
             }
             fingerprint?.let { put("utls", JSONObject().put("enabled", true).put("fingerprint", it)) }
         }

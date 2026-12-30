@@ -84,22 +84,36 @@ object ConfigRedaction {
 
     /**
      * Credential-shaped patterns that can appear in free-form log text (core logs,
-     * exception messages): assignments, bearer tokens, URL userinfo and sensitive
-     * query parameters. Applied to log/metadata files in a report; idempotent.
+     * exception messages): assignments, bearer tokens, URL userinfo, share-link
+     * credentials and sensitive query parameters. Applied to log/metadata files in a
+     * report; idempotent. Precompiled once — redactReport runs on every startup pass.
      */
+    private val AUTHORIZATION_PATTERN = Regex("(?i)(authorization\\s*[:=]\\s*)(?:bearer\\s+)?\\S+")
+    private val BEARER_PATTERN = Regex("(?i)(bearer\\s+)\\S+")
+    private val ASSIGNMENT_PATTERN = Regex(
+        "(?i)\\b(password|passwd|pwd|token|secret|api[_-]?key|uuid|psk|private[_-]?key)(\\s*[:=]\\s*)(\"[^\"]*\"|'[^']*'|[^\\s&]+)",
+    )
+    private val QUERY_SECRET_PATTERN = Regex("(?i)([?&](?:token|password|passwd|api[_-]?key|secret|auth)=)[^&\\s\"']+")
+    private val URL_USERINFO_PATTERN = Regex("(?i)(https?://)[^/\\s:@\"']+:[^/\\s@\"']+@")
+    private val SHARE_LINK_PATTERN = Regex(
+        "(?i)\\b(?:vless|trojan|ss|vmess|hysteria2|hy2|tuic|anytls|socks|olcrtc|wireguard|awg)://[^\\s\"'<>]+",
+    )
+
     fun redactLogText(text: String): String {
         var result = text
-        result = Regex("(?i)(authorization\\s*[:=]\\s*)(?:bearer\\s+)?\\S+")
-            .replace(result) { "${it.groupValues[1]}redacted" }
-        result = Regex("(?i)(bearer\\s+)\\S+")
-            .replace(result) { "${it.groupValues[1]}redacted" }
-        result = Regex(
-            "(?i)\\b(password|passwd|pwd|token|secret|api[_-]?key|uuid|psk|private[_-]?key)(\\s*[:=]\\s*)(\"[^\"]*\"|'[^']*'|[^\\s&]+)",
-        ).replace(result) { "${it.groupValues[1]}${it.groupValues[2]}redacted" }
-        result = Regex("(?i)([?&](?:token|password|passwd|api[_-]?key|secret|auth)=)[^&\\s\"']+")
-            .replace(result) { "${it.groupValues[1]}redacted" }
-        result = Regex("(?i)(https?://)[^/\\s:@\"']+:[^/\\s@\"']+@")
-            .replace(result) { "${it.groupValues[1]}redacted@" }
+        result = AUTHORIZATION_PATTERN.replace(result) { "${it.groupValues[1]}redacted" }
+        result = BEARER_PATTERN.replace(result) { "${it.groupValues[1]}redacted" }
+        result = ASSIGNMENT_PATTERN.replace(result) {
+            "${it.groupValues[1]}${it.groupValues[2]}redacted"
+        }
+        result = QUERY_SECRET_PATTERN.replace(result) { "${it.groupValues[1]}redacted" }
+        result = URL_USERINFO_PATTERN.replace(result) { "${it.groupValues[1]}redacted@" }
+        // Share links carry their credential in the userinfo or in a base64 payload: keep
+        // only the scheme so a support log still shows which protocol was involved.
+        result = SHARE_LINK_PATTERN.replace(result) {
+            val schemeEnd = it.value.indexOf("://") + 3
+            it.value.substring(0, schemeEnd) + "redacted"
+        }
         return result
     }
 
@@ -148,16 +162,34 @@ object ConfigRedaction {
         directories.forEach(::redactReport)
     }
 
+    /**
+     * Copies the direct regular files of a report directory without following symlinks and
+     * optionally filtering by name. Report directories live on app-external storage where
+     * another app could plant a link to a private file before a crash report is archived.
+     */
+    fun copyReportFiles(source: File, destination: File, allow: (File) -> Boolean = { true }) {
+        destination.mkdirs()
+        val sourceCanonical = runCatching { source.canonicalFile }.getOrNull() ?: return
+        source.listFiles()?.forEach { file ->
+            if (!file.isFile || !allow(file)) return@forEach
+            val canonical = runCatching { file.canonicalFile }.getOrNull() ?: return@forEach
+            if (canonical.parentFile != sourceCanonical) return@forEach
+            canonical.copyTo(File(destination, file.name), overwrite = true)
+        }
+    }
+
     private fun redactObject(obj: JSONObject, redactAllValues: Boolean = false) {
         val keys = obj.keys().asSequence().toList()
         for (key in keys) {
             val normalizedKey = normalizeKey(key)
+            // Headers can be an object or a bare array of strings; both must mask every value.
+            val redactChildren = redactAllValues ||
+                normalizedKey == "header" ||
+                normalizedKey == "headers" ||
+                normalizedKey.endsWith("_headers")
             when (val value = obj.opt(key)) {
-                is JSONObject -> redactObject(
-                    value,
-                    redactAllValues || normalizedKey == "header" || normalizedKey == "headers" || normalizedKey.endsWith("_headers"),
-                )
-                is JSONArray -> redactArray(value, redactAllValues)
+                is JSONObject -> redactObject(value, redactChildren)
+                is JSONArray -> redactArray(value, redactChildren)
                 is String -> if (value.isNotEmpty()) {
                     when {
                         redactAllValues || normalizedKey in SECRET_KEYS -> obj.put(key, REDACTED)
@@ -173,6 +205,9 @@ object ConfigRedaction {
             when (val value = array.opt(index)) {
                 is JSONObject -> redactObject(value, redactAllValues)
                 is JSONArray -> redactArray(value, redactAllValues)
+                // Header arrays are usually [{"name":"Authorization","value":"..."}], but a
+                // bare string list (`headers: ["Bearer ..."]`) must not slip through unmasked.
+                is String -> if (redactAllValues && value.isNotEmpty()) array.put(index, REDACTED)
             }
         }
     }

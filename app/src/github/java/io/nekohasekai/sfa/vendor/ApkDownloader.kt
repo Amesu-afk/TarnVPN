@@ -3,15 +3,32 @@ package io.nekohasekai.sfa.vendor
 import io.nekohasekai.sfa.Application
 import io.nekohasekai.sfa.update.UpdateState
 import io.nekohasekai.sfa.utils.HTTPClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import java.io.Closeable
 import java.io.File
 
 class ApkDownloader : Closeable {
     private val client = HTTPClient()
 
-    suspend fun download(url: String): File = withContext(Dispatchers.IO) {
+    /**
+     * Runs the blocking HTTP read in a child job and closes the client as soon as the caller
+     * cancels. Without that, `downloadJob.cancel()` in the update dialog detached the dialog
+     * while the IO thread kept reading up to 256 MB (and could still save the APK).
+     */
+    suspend fun download(url: String): File = coroutineScope {
+        val job = async(Dispatchers.IO) { downloadBlocking(url) }
+        try {
+            job.await()
+        } catch (e: CancellationException) {
+            runCatching { client.close() }
+            throw e
+        }
+    }
+
+    private fun downloadBlocking(url: String): File {
         val cacheDir = File(Application.application.cacheDir, "updates")
         cacheDir.mkdirs()
         require(url.startsWith("https://")) { "APK download requires HTTPS" }
@@ -29,7 +46,7 @@ class ApkDownloader : Closeable {
         }
 
         UpdateState.saveApkPath(apkFile)
-        apkFile
+        return apkFile
     }
 
     override fun close() {

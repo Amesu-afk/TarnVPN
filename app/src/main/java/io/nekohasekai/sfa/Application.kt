@@ -10,6 +10,7 @@ import android.net.ConnectivityManager
 import android.net.wifi.WifiManager
 import android.os.PowerManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.SetupOptions
@@ -27,6 +28,7 @@ import io.nekohasekai.sfa.utils.HookModuleUpdateNotifier
 import io.nekohasekai.sfa.utils.HookStatusClient
 import io.nekohasekai.sfa.utils.PrivilegeSettingsClient
 import io.nekohasekai.sfa.vendor.Vendor
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
@@ -50,56 +52,74 @@ class Application : Application() {
         }.onFailure {
             Log.d("Application", "set locale: ${it.message}")
         }
-        HookStatusClient.register(this)
-        PrivilegeSettingsClient.register(this)
+        runCatching { HookStatusClient.register(this) }
+            .onFailure { Log.w("Application", "hook status register failed", it) }
+        runCatching { PrivilegeSettingsClient.register(this) }
+            .onFailure { Log.w("Application", "privilege settings register failed", it) }
 
         val baseDir = filesDir
         baseDir.mkdirs()
-        val workingDir = getExternalFilesDir(null)
+        val workingDir = WorkingDirectory.resolve(baseDir)
         val tempDir = cacheDir
         tempDir.mkdirs()
-        if (workingDir != null) {
-            workingDir.mkdirs()
-            // A native crash can leave the latest raw snapshot outside a report directory.
-            // CrashReportManager archives it with redaction before deleting the original.
-            CrashReportManager.install(workingDir, baseDir)
-            OOMReportManager.install(workingDir)
-            // Native crash/OOM snapshots are written before any UI opens. Sanitize them
-            // synchronously at process startup, before DocumentsProvider or report screens
-            // can expose the external working directory.
-            ConfigRedaction.redactReports(File(workingDir, CrashReportManager.CRASH_REPORTS_DIR_NAME))
-            ConfigRedaction.redactReports(File(workingDir, OOMReportManager.OOM_REPORTS_DIR_NAME))
+        // Bring reports/logs/pending crash snapshots from the old external working directory
+        // into app-private storage before any manager scans them. Symlinks are dropped, not
+        // followed, so an older-platform storage writer cannot redirect the move.
+        WorkingDirectory.migrateLegacyDirectory(getExternalFilesDir(null), workingDir)
+        // A native crash can leave the latest raw snapshot outside a report directory.
+        // CrashReportManager archives it with redaction before deleting the original.
+        CrashReportManager.install(workingDir, baseDir)
+        OOMReportManager.install(workingDir)
+        // Native crash/OOM snapshots are written before any UI opens. Sanitize the report
+        // directories off the main thread once the process is up; report readers also redact
+        // defensively before exposing content.
+        val crashReportsDir = File(workingDir, CrashReportManager.CRASH_REPORTS_DIR_NAME)
+        val oomReportsDir = File(workingDir, OOMReportManager.OOM_REPORTS_DIR_NAME)
+        // Must run before any CommandServer or checkConfig can be reached from Always-on,
+        // BOOT_COMPLETED, a tile tap or a stale sticky restart — they do not wait for a
+        // background initializer. Setup only stores process-global paths and redirects stderr.
+        runCatching {
+            setupLibbox(baseDir, workingDir, tempDir)
+        }.onFailure {
+            Log.e("Application", "libbox setup failed", it)
         }
+        // An OOM kill before the next start leaves the recorder's draft in oom_draft; promote
+        // it into oom_reports before any UI can scan reports, or it stays invisible forever.
+        runCatching { Libbox.promoteOOMDraft() }
+            .onFailure { Log.w("Application", "oom draft promote failed", it) }
 
+        val exceptionHandler = CoroutineExceptionHandler { _, e ->
+            Log.w("Application", "startup task failed", e)
+        }
         @Suppress("OPT_IN_USAGE")
-        GlobalScope.launch(Dispatchers.IO) {
-            initialize(baseDir, workingDir, tempDir)
-            AppProxy.ensure()
-            UpdateProfileWork.reconfigureUpdater()
-            WatchdogWork.reconfigure()
-            HookModuleUpdateNotifier.sync(this@Application)
+        GlobalScope.launch(Dispatchers.IO + exceptionHandler) {
+            runCatching { ConfigRedaction.redactReports(crashReportsDir) }
+                .onFailure { Log.w("Application", "crash report redaction failed", it) }
+            runCatching { ConfigRedaction.redactReports(oomReportsDir) }
+                .onFailure { Log.w("Application", "oom report redaction failed", it) }
+            runCatching { AppProxy.ensure() }.onFailure { Log.w("Application", "app proxy init failed", it) }
+            runCatching { UpdateProfileWork.reconfigureUpdater() }.onFailure { Log.w("Application", "profile updater init failed", it) }
+            runCatching { WatchdogWork.reconfigure() }.onFailure { Log.w("Application", "watchdog init failed", it) }
+            runCatching { HookModuleUpdateNotifier.sync(this@Application) }.onFailure { Log.w("Application", "hook notifier init failed", it) }
         }
 
         if (Vendor.isPerAppProxyAvailable()) {
-            registerReceiver(
+            ContextCompat.registerReceiver(
+                this,
                 AppChangeReceiver(),
                 IntentFilter().apply {
                     addAction(Intent.ACTION_PACKAGE_ADDED)
                     addAction(Intent.ACTION_PACKAGE_REPLACED)
                     addDataScheme("package")
                 },
+                ContextCompat.RECEIVER_NOT_EXPORTED,
             )
         }
     }
 
-    private fun initialize(baseDir: File, workingDir: File?, tempDir: File) {
-        val actualWorkingDir = workingDir ?: return
-        setupLibbox(baseDir, actualWorkingDir, tempDir)
-    }
-
     fun reloadSetupOptions() {
         val baseDir = filesDir
-        val workingDir = getExternalFilesDir(null) ?: return
+        val workingDir = WorkingDirectory.resolve(baseDir)
         val tempDir = cacheDir
         Libbox.reloadSetupOptions(createSetupOptions(baseDir, workingDir, tempDir))
     }

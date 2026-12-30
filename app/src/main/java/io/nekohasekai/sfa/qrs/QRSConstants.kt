@@ -17,8 +17,10 @@ object QRSConstants {
     const val MIN_SLICE_SIZE = 100
     const val MAX_SLICE_SIZE = 1500
 
-    // Untrusted QR frames must not be able to request unbounded allocations.
-    const val MAX_DEGREE = 1000
+    // Untrusted QR frames must not be able to request unbounded allocations. A degree of
+    // 1000 made every pending block register O(d^2) subkeys (hundreds of MB from a stream of
+    // frames); 64 keeps a real frame within QR capacity and the bookkeeping small.
+    const val MAX_DEGREE = 64
     const val MAX_TOTAL_BLOCKS = 100_000
     const val MAX_COMPRESSED_SIZE = 16 * 1024 * 1024
     const val MAX_DECOMPRESSED_SIZE = 16 * 1024 * 1024

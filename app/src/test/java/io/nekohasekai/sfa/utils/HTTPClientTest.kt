@@ -86,12 +86,31 @@ class HTTPClientTest {
                     exchange.sendResponseHeaders(302, -1)
                     exchange.close()
                 }
-                HTTPClient("test").use { client ->
+                // This test redirects between two loopback test servers; production would
+                // reject the private redirect target by default.
+                HTTPClient("test", allowPrivateHosts = true).use { client ->
                     assertEquals(
                         "absent",
                         client.getString(origin.url("/"), mapOf("Authorization" to "secret")),
                     )
                 }
+            }
+        }
+    }
+
+    @Test
+    fun `redirect to a loopback host is rejected by default`() {
+        HttpsTestServer().use { server ->
+            server.createContext("/") { exchange ->
+                exchange.responseHeaders.add("Location", server.url("/target"))
+                exchange.sendResponseHeaders(302, -1)
+                exchange.close()
+            }
+            HTTPClient("test").use { client ->
+                val error = assertThrows(IllegalArgumentException::class.java) {
+                    client.getString(server.url("/"))
+                }
+                assertEquals("Private or local address is not allowed", error.message)
             }
         }
     }
@@ -123,7 +142,7 @@ class HTTPClientTest {
                 exchange.sendResponseHeaders(302, -1)
                 exchange.close()
             }
-            HTTPClient("test").use { client ->
+            HTTPClient("test", allowPrivateHosts = true).use { client ->
                 assertThrows(IllegalStateException::class.java) {
                     client.getString(server.url("/"))
                 }

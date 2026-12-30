@@ -179,7 +179,24 @@ internal object SingBoxConfigParser {
         return root
     }
 
-    private fun copy(obj: JSONObject): JSONObject = JSONObject(obj.toString())
+    private fun copy(obj: JSONObject): JSONObject = JSONObject().also { target ->
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            target.put(key, copyValue(obj.opt(key)))
+        }
+    }
+
+    private fun copyValue(value: Any?): Any? = when (value) {
+        null -> null
+        is JSONObject -> copy(value)
+        is JSONArray -> JSONArray().also { array ->
+            for (index in 0 until value.length()) {
+                array.put(copyValue(value.opt(index)))
+            }
+        }
+        else -> if (value === JSONObject.NULL) JSONObject.NULL else value
+    }
 
     private val SESSION_TABLE_KEYS = setOf("sessiontable", "sessionidtable")
     private val SESSION_LENGTH_KEYS = setOf("sessionlength", "sessionidlength")
@@ -326,6 +343,11 @@ internal object SingBoxConfigParser {
                 normalizeXhttpSession(this)
             }
         }
+        // Strip certificate opt-outs at import time too. BoxService strips them again before
+        // every start, but keeping `insecure` on disk made the stored profile and the
+        // "TLS not verified" badge disagree with what the core actually ran.
+        ClientConfigSanitizer.stripInsecureKeys(primary)
+        detours.forEach(ClientConfigSanitizer::stripInsecureKeys)
         fun remapDetour(outbound: JSONObject) {
             val target = str(outbound, "detour")
             if (target.isEmpty()) return

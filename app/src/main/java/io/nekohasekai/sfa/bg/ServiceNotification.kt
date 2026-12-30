@@ -49,37 +49,38 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
         CommandClient(GlobalScope, CommandClient.ConnectionType.Status, this, localOnly = true)
     private var receiverRegistered = false
 
-    private val notificationBuilder by lazy {
-        NotificationCompat.Builder(service, notificationChannel).setShowWhen(false).setOngoing(true)
-            .setContentTitle("sing-box").setOnlyAlertOnce(true)
-            .setSmallIcon(R.drawable.ic_menu)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setContentIntent(
-                PendingIntent.getActivity(
+    @Volatile
+    private var lastTitle: String = "sing-box"
+
+    private fun builder(title: String, content: String): NotificationCompat.Builder = NotificationCompat.Builder(service, notificationChannel).setShowWhen(false).setOngoing(true)
+        .setContentTitle(title).setContentText(content).setOnlyAlertOnce(true)
+        .setSmallIcon(R.drawable.ic_menu)
+        .setCategory(NotificationCompat.CATEGORY_SERVICE)
+        .setContentIntent(
+            PendingIntent.getActivity(
+                service,
+                0,
+                Intent(
                     service,
+                    MainActivity::class.java,
+                ).setFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
+                flags,
+            ),
+        )
+        .setPriority(NotificationCompat.PRIORITY_LOW).apply {
+            addAction(
+                NotificationCompat.Action.Builder(
                     0,
-                    Intent(
+                    service.getText(R.string.stop),
+                    PendingIntent.getBroadcast(
                         service,
-                        MainActivity::class.java,
-                    ).setFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
-                    flags,
-                ),
-            )
-            .setPriority(NotificationCompat.PRIORITY_LOW).apply {
-                addAction(
-                    NotificationCompat.Action.Builder(
                         0,
-                        service.getText(R.string.stop),
-                        PendingIntent.getBroadcast(
-                            service,
-                            0,
-                            Intent(Action.SERVICE_CLOSE).setPackage(service.packageName),
-                            flags,
-                        ),
-                    ).build(),
-                )
-            }
-    }
+                        Intent(Action.SERVICE_CLOSE).setPackage(service.packageName),
+                        flags,
+                    ),
+                ).build(),
+            )
+        }
 
     fun show(lastProfileName: String, @StringRes contentTextId: Int) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -91,11 +92,10 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
                 ),
             )
         }
+        lastTitle = lastProfileName.takeIf { it.isNotBlank() } ?: "sing-box"
         service.startForeground(
             notificationId,
-            notificationBuilder
-                .setContentTitle(lastProfileName.takeIf { it.isNotBlank() } ?: "sing-box")
-                .setContentText(service.getString(contentTextId)).build(),
+            builder(lastTitle, service.getString(contentTextId)).build(),
         )
     }
 
@@ -124,7 +124,7 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
             Libbox.formatBytes(status.uplink) + "/s ↑\t" + Libbox.formatBytes(status.downlink) + "/s ↓"
         Application.notificationManager.notify(
             notificationId,
-            notificationBuilder.setContentText(content).build(),
+            builder(lastTitle, content).build(),
         )
     }
 

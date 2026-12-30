@@ -186,4 +186,130 @@ class ClientConfigSanitizerTest {
         assertFalse(outbounds.getJSONObject(1).has("allow_insecure_crypto"))
         assertEquals("vless", outbounds.getJSONObject(0).getString("type"))
     }
+
+    @Test
+    fun `route final resolving to a direct outbound and broad direct rules are rejected`() {
+        val directTaggedFinal = JSONObject().apply {
+            put("inbounds", JSONArray().put(safeTun()))
+            put("outbounds", JSONArray().put(JSONObject().put("type", "direct").put("tag", "bypass")))
+            put("route", JSONObject().put("final", "bypass"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ClientConfigSanitizer.sanitize(directTaggedFinal.toString())
+        }
+
+        fun withRule(rule: JSONObject): String = JSONObject().apply {
+            put("inbounds", JSONArray().put(safeTun()))
+            put("route", JSONObject().put("rules", JSONArray().put(rule)))
+        }.toString()
+
+        val broadRules = listOf(
+            JSONObject().put("outbound", "direct"),
+            JSONObject().put("network", "tcp").put("outbound", "direct"),
+            JSONObject().put("inbound", JSONArray().put("tun-in")).put("outbound", "direct"),
+            JSONObject().put("domain_suffix", JSONArray().put(".ru")).put("invert", true).put("outbound", "direct"),
+        )
+        for (rule in broadRules) {
+            assertThrows(rule.toString(), IllegalArgumentException::class.java) {
+                ClientConfigSanitizer.sanitize(withRule(rule))
+            }
+        }
+
+        val narrowRule = JSONObject().put("ip_is_private", true).put("outbound", "direct")
+        ClientConfigSanitizer.sanitize(withRule(narrowRule))
+    }
+
+    @Test
+    fun `log output is stripped and external rule sets are rejected`() {
+        val config = JSONObject().apply {
+            put("inbounds", JSONArray().put(safeTun()))
+            put(
+                "log",
+                JSONObject().put("level", "info")
+                    .put("output", "/data/data/app.tarnvpn/files/configs/own.json"),
+            )
+        }
+        val sanitized = JSONObject(ClientConfigSanitizer.sanitize(config.toString()))
+        assertFalse(sanitized.getJSONObject("log").has("output"))
+
+        val remoteSet = JSONObject().apply {
+            put("inbounds", JSONArray().put(safeTun()))
+            put(
+                "route",
+                JSONObject().put(
+                    "rule_set",
+                    JSONArray().put(
+                        JSONObject().put("type", "remote").put("tag", "x")
+                            .put("url", "https://example.com/list.srs"),
+                    ),
+                ),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ClientConfigSanitizer.sanitize(remoteSet.toString())
+        }
+
+        val localSet = JSONObject().apply {
+            put("inbounds", JSONArray().put(safeTun()))
+            put(
+                "route",
+                JSONObject().put(
+                    "rule_set",
+                    JSONArray().put(JSONObject().put("type", "local").put("tag", "x").put("path", "/etc/hosts")),
+                ),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ClientConfigSanitizer.sanitize(localSet.toString())
+        }
+    }
+
+    @Test
+    fun `malformed TUN exclusions and addresses are rejected`() {
+        for (entry in listOf("10.0.0.0/0 ", "x/0", "999.1.1.1/24", "10.0.0.0/33", "0.0.0.0/0x")) {
+            val config = JSONObject().apply {
+                put("inbounds", JSONArray().put(safeTun().put("route_exclude_address", JSONArray().put(entry))))
+            }
+            assertThrows(entry, IllegalArgumentException::class.java) {
+                ClientConfigSanitizer.sanitize(config.toString())
+            }
+        }
+
+        val badV4 = JSONObject().apply {
+            put("inbounds", JSONArray().put(safeTun().put("address", JSONArray().put("999.0.0.1/30"))))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ClientConfigSanitizer.sanitize(badV4.toString())
+        }
+
+        val badV6 = JSONObject().apply {
+            put(
+                "inbounds",
+                JSONArray().put(
+                    safeTun().put("address", JSONArray().put("172.19.0.1/30").put("gggg::1/126")),
+                ),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ClientConfigSanitizer.sanitize(badV6.toString())
+        }
+    }
+
+    @Test
+    fun `VPN profiles require a TUN inbound when requested`() {
+        val appProxy = JSONObject().apply {
+            put("type", "socks")
+            put("tag", VlessImporter.APP_PROXY_TAG)
+            put("listen", "127.0.0.1")
+            put("users", JSONArray().put(JSONObject().put("username", "u").put("password", "p")))
+        }
+        val config = JSONObject().put("inbounds", JSONArray().put(appProxy))
+        ClientConfigSanitizer.sanitize(config.toString())
+        assertThrows(IllegalArgumentException::class.java) {
+            ClientConfigSanitizer.sanitize(config.toString(), requireTun = true)
+        }
+
+        val withTun = JSONObject().put("inbounds", JSONArray().put(safeTun()).put(appProxy))
+        ClientConfigSanitizer.sanitize(withTun.toString(), requireTun = true)
+    }
 }

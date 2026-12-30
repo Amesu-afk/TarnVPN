@@ -3,8 +3,10 @@ package io.nekohasekai.sfa.bg
 import android.content.Context
 import android.util.Log
 import androidx.work.BackoffPolicy
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -15,6 +17,7 @@ import io.nekohasekai.sfa.database.Settings
 import io.nekohasekai.sfa.database.TypedProfile
 import io.nekohasekai.sfa.utils.ClientConfigSanitizer
 import io.nekohasekai.sfa.utils.HTTPClient
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.Date
 import java.util.concurrent.TimeUnit
@@ -54,6 +57,11 @@ class UpdateProfileWork {
                     .apply {
                         if (minInitDelay > 0) setInitialDelay(minInitDelay, TimeUnit.SECONDS)
                         setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.MINUTES)
+                        setConstraints(
+                            Constraints.Builder()
+                                .setRequiredNetworkType(NetworkType.CONNECTED)
+                                .build(),
+                        )
                     }
                     .build(),
             )
@@ -80,11 +88,18 @@ class UpdateProfileWork {
                     val sanitized = ClientConfigSanitizer.sanitize(content)
                     Libbox.checkConfig(sanitized)
                     val file = File(profile.typed.path)
-                    if (file.readText() != sanitized) {
-                        File(profile.typed.path).writeText(sanitized)
-                        if (profile.id == selectedProfile) {
-                            selectedProfileUpdated = true
+                    // Same lock as every other writer; AtomicFile keeps the previous config
+                    // readable if the process dies mid-write or a reload reads concurrently.
+                    val changed = ProfileManager.fileMutex.withLock {
+                        if (file.readText() != sanitized) {
+                            ProfileManager.writeConfigAtomically(file, sanitized)
+                            true
+                        } else {
+                            false
                         }
+                    }
+                    if (changed && profile.id == selectedProfile) {
+                        selectedProfileUpdated = true
                     }
                     profile.typed.lastUpdated = Date()
                     ProfileManager.update(profile)

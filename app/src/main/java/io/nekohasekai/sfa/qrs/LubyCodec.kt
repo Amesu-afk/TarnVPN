@@ -4,6 +4,12 @@ import java.util.zip.CRC32
 import kotlin.random.Random
 
 class LubyCodec(private val sliceSize: Int = QRSConstants.DEFAULT_SLICE_SIZE) {
+    companion object {
+        /** Bounds on decoder bookkeeping so a stream of crafted frames cannot grow it without limit. */
+        internal const val MAX_PENDING_BLOCKS = 1024
+        internal const val MAX_SUBKEY_ENTRIES = 4096
+    }
+
     init {
         require(sliceSize in QRSConstants.MIN_SLICE_SIZE..QRSConstants.MAX_SLICE_SIZE) { "Invalid slice size" }
     }
@@ -181,6 +187,7 @@ class LubyCodec(private val sliceSize: Int = QRSConstants.DEFAULT_SLICE_SIZE) {
 
         // Still pending: store and register for future matching
         if (indices.size > 1) {
+            if (state.blockKeyMap.size >= MAX_PENDING_BLOCKS) return
             val newKey = indicesToKey(indices)
             state.blockKeyMap[newKey] = pending
 
@@ -190,7 +197,10 @@ class LubyCodec(private val sliceSize: Int = QRSConstants.DEFAULT_SLICE_SIZE) {
             }
 
             // Register subkeys for superset matching (degree > 2)
-            if (indices.size > 2) {
+            if (indices.size > 2 &&
+                state.blockSubkeyMap.size < MAX_SUBKEY_ENTRIES &&
+                state.blockDisposeMap.size < MAX_SUBKEY_ENTRIES
+            ) {
                 for (i in indices.indices) {
                     val subkey = indicesToKey(indices.filterIndexed { j, _ -> j != i })
                     val dispose: () -> Unit = { state.blockSubkeyMap[subkey]?.remove(pending) }
@@ -227,7 +237,16 @@ class LubyCodec(private val sliceSize: Int = QRSConstants.DEFAULT_SLICE_SIZE) {
         }
     }
 
-    private fun indicesToKey(indices: List<Int>): IntArrayKey = IntArrayKey(indices.sorted().toIntArray())
+    private fun indicesToKey(indices: List<Int>): IntArrayKey {
+        var alreadySorted = true
+        for (index in 1 until indices.size) {
+            if (indices[index] < indices[index - 1]) {
+                alreadySorted = false
+                break
+            }
+        }
+        return IntArrayKey(if (alreadySorted) indices.toIntArray() else indices.sorted().toIntArray())
+    }
 
     private fun propagateDecoding(state: DecodingState, decodedIdx: Int, queue: ArrayDeque<DecodingState.PendingBlock>) {
         val toProcess = ArrayDeque<Int>()

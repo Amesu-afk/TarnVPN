@@ -1,11 +1,36 @@
 package io.nekohasekai.sfa.tarn.data
 
+import android.net.Uri
 import android.util.AtomicFile
 import io.nekohasekai.sfa.Application
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import java.util.UUID
+
+/**
+ * Dedup/fetch key for a subscription URL. Case and an explicit default port do not make two
+ * URLs different, and the fragment is never sent over HTTP — keeping it used to let
+ * `https://host/sub#1` and `...#2` create two subscriptions with duplicate profiles.
+ */
+internal fun normalizeSubscriptionUrl(raw: String): String {
+    val trimmed = raw.trim()
+    val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return trimmed
+    val scheme = uri.scheme?.lowercase(Locale.US) ?: return trimmed
+    val host = uri.host?.lowercase(Locale.US)
+    if (host.isNullOrEmpty()) return trimmed
+    val defaultPort = when (scheme) {
+        "https" -> 443
+        "http" -> 80
+        else -> -1
+    }
+    val port = if (uri.port == -1 || uri.port == defaultPort) "" else ":${uri.port}"
+    val userInfo = uri.encodedUserInfo?.let { "$it@" }.orEmpty()
+    val path = uri.encodedPath.orEmpty()
+    val query = uri.encodedQuery?.let { "?$it" }.orEmpty()
+    return "$scheme://$userInfo$host$port$path$query"
+}
 
 /**
  * A tracked subscription: an HTTPS URL that expands to many servers, remembered so it can be
@@ -27,6 +52,11 @@ data class Subscription(
     /** Epoch millis of the last successful refresh, or 0 when never fetched. */
     val lastUpdated: Long,
     val autoUpdate: Boolean,
+    /**
+     * Epoch millis of the last refresh attempt (successful or not). When an attempt failed,
+     * [lastAttempt] is newer than [lastUpdated] and keeps the next foreground retry at bay.
+     */
+    val lastAttempt: Long = 0L,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -34,6 +64,7 @@ data class Subscription(
         .put("url", url)
         .put("lastUpdated", lastUpdated)
         .put("autoUpdate", autoUpdate)
+        .put("lastAttempt", lastAttempt)
 
     companion object {
         fun fromJson(o: JSONObject): Subscription? {
@@ -45,6 +76,7 @@ data class Subscription(
                 url = url,
                 lastUpdated = o.optLong("lastUpdated", 0L),
                 autoUpdate = o.optBoolean("autoUpdate", false),
+                lastAttempt = o.optLong("lastAttempt", 0L),
             )
         }
 
@@ -66,13 +98,25 @@ object TarnSubscriptionStore {
     @Synchronized
     fun load(): List<Subscription> {
         val f = file
-        if (!f.isFile && !File(f.path + ".bak").isFile) return emptyList()
-        // Recover AtomicFile backups, and never overwrite unreadable/corrupt data as an empty list.
-        val text = AtomicFile(f).openRead().bufferedReader().use { it.readText() }
-        val array = JSONArray(text)
-        return (0 until array.length()).mapNotNull { i ->
-            array.optJSONObject(i)?.let(Subscription::fromJson)
-        }
+        val backup = File(f.path + ".bak")
+        if (!f.isFile && !backup.isFile) return emptyList()
+        // AtomicFile only restores .bak when the main file is missing. A corrupt main file
+        // used to throw from JSONArray() and take the whole subscriptions screen down; parse
+        // the main file defensively and fall back to the backup copy.
+        parseStore(f)?.let { return it }
+        parseStore(backup)?.let { return it }
+        return emptyList()
+    }
+
+    private fun parseStore(file: File): List<Subscription>? {
+        if (!file.isFile) return null
+        return runCatching {
+            val text = file.readText()
+            val array = JSONArray(text)
+            (0 until array.length()).mapNotNull { i ->
+                array.optJSONObject(i)?.let(Subscription::fromJson)
+            }
+        }.getOrNull()
     }
 
     @Synchronized
@@ -94,7 +138,10 @@ object TarnSubscriptionStore {
     fun get(id: String): Subscription? = load().firstOrNull { it.id == id }
 
     @Synchronized
-    fun findByUrl(url: String): Subscription? = load().firstOrNull { it.url == url }
+    fun findByUrl(url: String): Subscription? {
+        val key = normalizeSubscriptionUrl(url)
+        return load().firstOrNull { normalizeSubscriptionUrl(it.url) == key }
+    }
 
     @Synchronized
     fun upsert(subscription: Subscription) {
@@ -108,6 +155,22 @@ object TarnSubscriptionStore {
     fun remove(id: String) {
         save(load().filterNot { it.id == id })
     }
+}
+
+/** Failed auto-update attempts are retried no sooner than this (15 minutes). */
+internal const val SUBSCRIPTION_RETRY_BACKOFF_MS = 15 * 60_000L
+
+/**
+ * True when the last refresh attempt failed (no newer successful `lastUpdated`) and the retry
+ * delay has not elapsed yet. A successful refresh has `lastUpdated >= lastAttempt`, so it is
+ * governed by the normal auto-update interval instead.
+ */
+internal fun Subscription.isRetryBackoffActive(
+    now: Long,
+    retryDelayMs: Long = SUBSCRIPTION_RETRY_BACKOFF_MS,
+): Boolean {
+    if (lastAttempt <= lastUpdated) return false
+    return (now - lastAttempt).coerceAtLeast(0L) < retryDelayMs
 }
 
 /** A subscription plus the live count of profiles that still carry its `.sub` sidecar. */

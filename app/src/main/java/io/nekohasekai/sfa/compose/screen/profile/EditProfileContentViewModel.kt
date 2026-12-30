@@ -234,7 +234,15 @@ class EditProfileContentViewModel(private val profileId: Long, initialIsReadOnly
                 val sanitized = ClientConfigSanitizer.sanitize(currentContent)
                 Libbox.checkConfig(sanitized)
                 profile?.let { p ->
-                    File(p.typed.path).writeText(sanitized)
+                    val file = File(p.typed.path)
+                    ProfileManager.writeConfigAtomically(file, sanitized)
+                    // Manual JSON edits must survive the next connect: a .vless sidecar makes
+                    // BoxService regenerate the config from the original link, silently
+                    // discarding this save. Drop the source/subscription sidecars so the edited
+                    // file is what runs and a later subscription refresh cannot overwrite it.
+                    val base = File(file.parentFile, file.nameWithoutExtension)
+                    runCatching { File(base.path + ".vless").delete() }
+                    runCatching { File(base.path + ".sub").delete() }
                 }
 
                 _uiState.update {

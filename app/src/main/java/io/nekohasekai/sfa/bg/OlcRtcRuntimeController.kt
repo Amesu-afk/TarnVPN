@@ -162,6 +162,17 @@ internal class OlcRtcRuntimeController(private val service: Service) {
         stopLocked()
     }
 
+    /**
+     * Aborts an in-flight [startForProfile]/[restartIfDead] without taking [lifecycleLock],
+     * which is held while the blocking JNI waitReady runs. Mobile.stop() cancels the carrier
+     * context, and waitReady wakes on its done channel instead of holding the reload mutex
+     * for up to a minute after the user pressed stop.
+     */
+    fun interrupt() {
+        session = null
+        runCatching { Mobile.stop() }
+    }
+
     private fun stopLocked() {
         session = null
         stopRuntime()

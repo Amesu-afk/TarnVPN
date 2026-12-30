@@ -15,6 +15,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -71,6 +72,8 @@ import io.nekohasekai.sfa.update.UpdateChecks
 import io.nekohasekai.sfa.utils.VlessImporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -109,6 +112,17 @@ internal fun shouldOfferLockdownPrompt(
     serviceMode: String,
 ): Boolean = serviceStatus == Status.Started && !promptShown && serviceMode == ServiceMode.VPN
 
+private data class TarnShellDashboard(
+    val selectedProfileId: Long,
+    val selectedProfileName: String?,
+    val serviceStartTime: Long?,
+)
+
+/** Reads the current snapshot once for remember(); updates arrive through the mapped flow. */
+private fun initialDashboardState(viewModel: DashboardViewModel): TarnShellDashboard = viewModel.uiState.value.let {
+    TarnShellDashboard(it.selectedProfileId, it.selectedProfileName, it.serviceStartTime)
+}
+
 /**
  * The TarnVPN interface: three screens over the unchanged sing-box service layer.
  *
@@ -131,7 +145,20 @@ fun TarnShell(
     val serversState by serversViewModel.uiState.collectAsState()
     val subscriptionsViewModel: TarnSubscriptionsViewModel = viewModel()
     val subscriptionsState by subscriptionsViewModel.uiState.collectAsState()
-    val dashboardState by dashboardViewModel.uiState.collectAsState()
+    // DashboardUiState carries traffic rates and history updated every second while connected.
+    // The shell only reads these three fields, so map+distinctUntilChanged keeps the whole
+    // shell from recomposing at 1 Hz (and dragging the server list/map along with it).
+    val dashboardChanges = remember(dashboardViewModel) {
+        dashboardViewModel.uiState
+            .map {
+                TarnShellDashboard(it.selectedProfileId, it.selectedProfileName, it.serviceStartTime)
+            }
+            .distinctUntilChanged()
+    }
+    val dashboardInitial = remember(dashboardViewModel) {
+        initialDashboardState(dashboardViewModel)
+    }
+    val dashboardState by dashboardChanges.collectAsState(initial = dashboardInitial)
 
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -226,6 +253,12 @@ fun TarnShell(
         scope.launch { reloadRunningService() }
     }
 
+    // Foreground auto-update can rewrite the active profile's config (a rotated link or
+    // key); reload the live tunnel just like a manual subscription refresh does.
+    LaunchedEffect(subscriptionsViewModel) {
+        subscriptionsViewModel.onAutoRefreshed = { reloadRunningService() }
+    }
+
     // DNS, IPv6 and fragmentation are all baked into a profile's config file once at import
     // time (see VlessImporter), so a change to any of them has to be pushed into every
     // stored profile rather than just the next one created — otherwise flipping a toggle
@@ -297,7 +330,13 @@ fun TarnShell(
     fun onIpv6Change(enabled: Boolean) {
         ipv6Enabled = enabled
         Settings.tarnIpv6Enabled = enabled
-        ipStrategy = if (enabled) Settings.IP_STRATEGY_AUTO else Settings.IP_STRATEGY_IPV4_ONLY
+        ipStrategy = if (enabled) {
+            // Re-enabling IPv6 must not discard the IPv6-flavoured strategy chosen in the
+            // Connection Lab; only an IPv4-only value has to move back to auto.
+            if (ipStrategy == Settings.IP_STRATEGY_IPV4_ONLY) Settings.IP_STRATEGY_AUTO else ipStrategy
+        } else {
+            Settings.IP_STRATEGY_IPV4_ONLY
+        }
         Settings.tarnIpStrategy = ipStrategy
         repatchSettingsAndReload()
     }
@@ -395,7 +434,7 @@ fun TarnShell(
     // after a connection are not comparable otherwise.
     LaunchedEffect(serviceStatus) {
         if (serviceStatus == Status.Started || serviceStatus == Status.Stopped) {
-            serversViewModel.probeAll()
+            serversViewModel.onServiceStatusChanged()
         }
     }
 
@@ -485,6 +524,10 @@ fun TarnShell(
                 popEnterTransition = popIn,
                 popExitTransition = popOut,
             ) {
+                DisposableEffect(serversViewModel) {
+                    serversViewModel.setScreenVisible(true)
+                    onDispose { serversViewModel.setScreenVisible(false) }
+                }
                 TarnServersScreen(
                     state = serversState,
                     selectedProfileId = selectedProfileId,
@@ -564,6 +607,7 @@ fun TarnShell(
                         splitAppCount = splitAppCount,
                         dnsProviderName = TarnDns.byId(dnsProvider).title,
                         dnsThroughVpn = dnsRoute != Settings.DNS_ROUTE_DIRECT,
+                        dnsRouteAuto = dnsRoute == Settings.DNS_ROUTE_AUTO,
                         ruDirect = ruDirect,
                         directDomainCount = directDomains.size,
                         ipv6Enabled = ipv6Enabled,
@@ -669,6 +713,9 @@ fun TarnShell(
             ) {
                 val dnsViewModel: TarnDnsViewModel = viewModel()
                 val dnsState by dnsViewModel.uiState.collectAsState()
+                LaunchedEffect(serviceStatus) {
+                    if (serviceStatus == Status.Stopped) dnsViewModel.probeAll()
+                }
                 TarnDnsScreen(
                     options = dnsState.options,
                     selectedId = dnsProvider,

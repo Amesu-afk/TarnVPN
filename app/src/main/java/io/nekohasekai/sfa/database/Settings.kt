@@ -32,9 +32,9 @@ object Settings {
             Application.application,
             KeyValueDatabase::class.java,
             Path.SETTINGS_DATABASE_PATH,
-        ).allowMainThreadQueries()
-            .fallbackToDestructiveMigration()
-            .enableMultiInstanceInvalidation()
+        ).fallbackToDestructiveMigration()
+            // Single-process app: no other process writes this database, and the invalidation
+            // binder client is unnecessary (it also flakes under Robolectric).
             .setQueryExecutor { GlobalScope.launch { it.run() } }
             .build()
     }
@@ -654,11 +654,17 @@ object Settings {
         val selectedProfileId = selectedProfile
         if (selectedProfileId == -1L) return false
         val profile = ProfileManager.get(selectedProfile) ?: return false
-        val content = JSONObject(File(profile.typed.path).readText())
-        val inbounds = content.getJSONArray("inbounds")
+        val content = try {
+            JSONObject(File(profile.typed.path).readText())
+        } catch (e: Exception) {
+            // A broken config is not "no TUN needed": fail closed to the VPN service so the
+            // start fails visibly instead of pretending to be connected through a proxy.
+            return true
+        }
+        val inbounds = content.optJSONArray("inbounds") ?: return true
         for (index in 0 until inbounds.length()) {
-            val inbound = inbounds.getJSONObject(index)
-            if (inbound.getString("type") == "tun") {
+            val inbound = inbounds.optJSONObject(index) ?: continue
+            if (inbound.optString("type").equals("tun", ignoreCase = true)) {
                 return true
             }
         }

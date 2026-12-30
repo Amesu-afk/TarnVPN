@@ -695,16 +695,16 @@ private fun ServerRow(
             Spacer(Modifier.width(12.dp))
             TarnLatencyReadout(latency)
 
-            if (selected || favourite) {
-                Spacer(Modifier.width(10.dp))
-                IconButton(onClick = onToggleFavourite, modifier = Modifier.size(24.dp)) {
-                    Icon(
-                        imageVector = if (favourite) Icons.Default.Star else Icons.Default.StarBorder,
-                        contentDescription = stringResource(R.string.tarn_servers_favourite),
-                        tint = if (favourite) TarnColors.Accent else TarnColors.TextDim,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
+            // The star must be reachable for any server, not only the active one: switching
+            // the active server just to favourite it reconnects the live tunnel.
+            Spacer(Modifier.width(10.dp))
+            IconButton(onClick = onToggleFavourite, modifier = Modifier.size(24.dp)) {
+                Icon(
+                    imageVector = if (favourite) Icons.Default.Star else Icons.Default.StarBorder,
+                    contentDescription = stringResource(R.string.tarn_servers_favourite),
+                    tint = if (favourite) TarnColors.Accent else TarnColors.TextDim,
+                    modifier = Modifier.size(16.dp),
+                )
             }
 
             Spacer(Modifier.width(4.dp))
