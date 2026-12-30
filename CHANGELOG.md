@@ -11,7 +11,7 @@
 - VPN-сервис: исправлен дедлок `onRevoke`, гонки `stopSelf`/быстрого reconnect, загрузка/плитка/сон, синхронный `Libbox.setup`, watchdog 90 с, per-app include/exclude.
 - Обновления: GitHub-сравнение по `versionCode`, честное состояние FDroid при VPN, отмена скачивания APK и очистка старого файла.
 - Оптимизации: настройки в памяти без Room на main, отложенный `probeAll`, мемоизация и `WorldMap.drawWithCache`, глубокое копирование JSON, ускоренный repatch.
-- CI/подпись: Actions по SHA, `CORE_COMMIT`, `spotlessCheck`, сборка всех release-вариантов без подписи + `lintOtherRelease`, `shrinkResources`, debug без release-ключа, пароли подписи вне дерева проекта, тесты без `isReturnDefaultValues`.
+- CI/подпись: Actions по SHA, `CORE_COMMIT`, `spotlessCheck`, сборка release-вариантов `other`/`play` без подписи + `lintOtherRelease`, `shrinkResources`, debug без release-ключа, пароли подписи вне дерева проекта, тесты без `isReturnDefaultValues`.
 - Безопасность/хвосты: `ApkValidation` учитывает v3 rotation lineage, убраны мёртвые location-разрешения/UI и `src/github`-манифест, чистятся временные архивы и старые кэши диагностики/share/debug.
 - `versionCode=784`, `CONFIG_GENERATION=22`; ядро `v1.14.3-tarnvpn-core`.
 

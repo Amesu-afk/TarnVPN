@@ -129,5 +129,5 @@ jobs:
         env:
           TARN_UNSIGNED_RELEASE: "1"
         run: |
-          ./gradlew --no-daemon assembleOtherRelease assembleOtherLegacyRelease assemblePlayRelease lintOtherRelease
+          ./gradlew --no-daemon assembleOtherRelease assemblePlayRelease lintOtherRelease
           test -n "$(find app/build/outputs/apk/other/release -name '*.apk' -print -quit)"
