@@ -2,12 +2,14 @@ package io.nekohasekai.sfa.qrs
 
 import android.util.Base64
 import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 import java.util.zip.Inflater
 
 class QRSDecoder {
     companion object {
         const val MAX_FRAME_BYTES = 4 + 4 * QRSConstants.MAX_DEGREE + 12 + QRSConstants.MAX_SLICE_SIZE
         const val MAX_BASE64_FRAME_LENGTH = ((MAX_FRAME_BYTES + 2) / 3) * 4 + 4
+        internal const val MAX_PROCESSED_HASHES = 2048
 
         internal fun isValidFrame(payload: ByteArray): Boolean = parsePayload(payload) != null
 
@@ -46,7 +48,12 @@ class QRSDecoder {
 
     private var codec: LubyCodec? = null
     private var state: LubyCodec.DecodingState? = null
-    private val processedHashes = mutableSetOf<Int>()
+
+    // SHA-256 hex strings in insertion order, bounded: a 32-bit content hash could be
+    // collided on purpose to drop real frames, and the set grew with every scanned frame.
+    private val processedHashes = LinkedHashSet<String>()
+
+    internal val processedHashCount: Int get() = processedHashes.size
 
     private val inflater = Inflater()
     private val decompressBuffer = ByteArray(8192)
@@ -94,7 +101,7 @@ class QRSDecoder {
     @Synchronized
     fun processFrame(payload: ByteArray): DecodeProgress? {
         if (payload.size !in 16..MAX_FRAME_BYTES) return null
-        val hash = payload.contentHashCode()
+        val hash = hashPayload(payload)
         if (hash in processedHashes) {
             return state?.let {
                 DecodeProgress(it.decodedCount, it.totalBlocks, it.decodedCount == it.totalBlocks)
@@ -103,6 +110,9 @@ class QRSDecoder {
 
         val block = parsePayload(payload) ?: return null
         processedHashes.add(hash)
+        while (processedHashes.size > MAX_PROCESSED_HASHES) {
+            processedHashes.remove(processedHashes.first())
+        }
 
         // Auto-detect dataset switch: if checksum changes, reset decoder.
         if (state != null && state!!.checksum != block.checksum) {
@@ -189,6 +199,18 @@ class QRSDecoder {
         codec = null
         state = null
         processedHashes.clear()
+    }
+
+    private fun hashPayload(payload: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(payload)
+        val hex = "0123456789abcdef"
+        val out = CharArray(digest.size * 2)
+        for (i in digest.indices) {
+            val value = digest[i].toInt() and 0xFF
+            out[i * 2] = hex[value ushr 4]
+            out[i * 2 + 1] = hex[value and 0xF]
+        }
+        return String(out)
     }
 
     val progress: DecodeProgress?

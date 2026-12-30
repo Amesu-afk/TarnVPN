@@ -9,6 +9,8 @@
     <exclude domain="external" path="crash_reports" />
     <exclude domain="external" path="oom_reports" />
     <exclude domain="external" path="oom_draft" />
+    <exclude domain="external" path="CrashReport-JVM.log" />
+    <exclude domain="external" path="CrashReport-JVM-metadata.json" />
 
     <!-- Profiles, settings and generated configs can contain VPN credentials. -->
     <exclude

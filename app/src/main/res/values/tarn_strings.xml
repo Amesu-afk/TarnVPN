@@ -116,9 +116,10 @@
     <string name="tarn_direct_domains_invalid">No domain in that. Expected something like example.com</string>
     <string name="tarn_direct_domains_remove">Remove</string>
     <string name="tarn_shield_dns_tunnel">DNS through VPN</string>
+    <string name="tarn_shield_dns_tunnel_auto_desc">Auto: video-CDN requests go directly, bypassing the VPN</string>
     <string name="tarn_shield_dns_tunnel_desc">On: DNS goes through the tunnel, so a DNS-leak test shows the exit region — but lookups are slower under load. Off: fast direct DNS (still encrypted), but the test shows your real region</string>
     <string name="tarn_shield_ipv6">IPv6</string>
-    <string name="tarn_shield_ipv6_desc">Route IPv6 through the tunnel</string>
+    <string name="tarn_shield_ipv6_desc">Use IPv6 for destinations; IPv6 traffic always goes through the tunnel</string>
     <string name="tarn_shield_fragment">TLS fragmentation</string>
     <string name="tarn_shield_fragment_desc">Helps when TLS is filtered</string>
 
@@ -250,6 +251,8 @@
     </plurals>
     <!-- Shown when the build has no releases repository configured (GitHubUpdateChecker.TARN_RELEASES_REPO). -->
     <string name="tarn_update_not_configured">Update checking is not set up in this build yet.</string>
+    <!-- Shown when an FDroid update check is requested while the VPN is up. -->
+    <string name="tarn_update_vpn_active">Turn off the VPN to check for updates.</string>
     <!-- Shown when a settings change could not be pushed into the running service. -->
     <string name="tarn_apply_failed">Could not apply the change to the running VPN.</string>
     <!-- Settings batch: boot autostart, subscription freshness, mux, server export. -->

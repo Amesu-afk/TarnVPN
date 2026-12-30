@@ -44,7 +44,7 @@ class WorkingDirectoryProvider : DocumentsProvider() {
     }
 
     private val baseDir: File
-        get() = context!!.getExternalFilesDir(null)!!
+        get() = WorkingDirectory.resolve(context!!)
 
     override fun onCreate(): Boolean = true
 

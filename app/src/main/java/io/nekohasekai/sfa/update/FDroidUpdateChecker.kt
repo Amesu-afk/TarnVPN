@@ -8,7 +8,7 @@ import io.nekohasekai.sfa.database.Settings
 
 fun checkFDroidUpdate(context: Context): UpdateInfo? {
     val status = BoxService.tunnelStatus
-    if (status != null && status != Status.Stopped) return null
+    if (status != null && status != Status.Stopped) throw UpdateCheckException.TunnelActive()
     val packageName = context.packageName
 
     @Suppress("DEPRECATION")

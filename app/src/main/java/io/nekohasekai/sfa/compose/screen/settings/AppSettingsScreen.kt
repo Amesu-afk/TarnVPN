@@ -149,6 +149,7 @@ fun AppSettingsScreen(
     val silentInstallVerifyFailedTemplate = stringResource(R.string.silent_install_verify_failed, "%1\$s")
     val noUpdatesAvailable = stringResource(R.string.no_updates_available)
     val updateTrackNotSupported = stringResource(R.string.update_track_not_supported)
+    val vpnActiveUpdateCheck = stringResource(R.string.tarn_update_vpn_active)
     fun silentInstallFailureFor(method: String): String = when (method) {
         "PACKAGE_INSTALLER" -> packageInstallerNotAvailable
         "SHIZUKU" -> shizukuNotAvailable
@@ -1308,28 +1309,36 @@ fun AppSettingsScreen(
                         .clickable(enabled = !isChecking) {
                             scope.launch {
                                 UpdateState.isChecking.value = true
-                                withContext(Dispatchers.IO) {
-                                    try {
-                                        val result = Vendor.checkUpdateAsync()
+                                try {
+                                    val result = withContext(Dispatchers.IO) {
+                                        val checked = Vendor.checkUpdateAsync()
                                         // Counts towards the automatic interval too: this asked
                                         // GitHub the same question UpdateChecks would have.
                                         Settings.lastUpdateCheckAt = System.currentTimeMillis()
-                                        UpdateState.setUpdate(result)
-                                        if (result == null) {
-                                            showErrorDialog = noUpdatesAvailable
-                                        } else {
-                                            showUpdateAvailableDialog = true
-                                        }
-                                    } catch (_: UpdateCheckException.TrackNotSupported) {
-                                        UpdateState.setUpdate(null)
-                                        showErrorDialog = updateTrackNotSupported
-                                    } catch (e: Exception) {
-                                        Log.e("AppSettingsScreen", "checkUpdateAsync failed", e)
-                                        UpdateState.setUpdate(null)
-                                        showErrorDialog = e.message
+                                        checked
                                     }
+                                    UpdateState.setUpdate(result)
+                                    if (result == null) {
+                                        showErrorDialog = noUpdatesAvailable
+                                    } else {
+                                        showUpdateAvailableDialog = true
+                                    }
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    // Leaving the screen cancels the scope; don't swallow it and
+                                    // leave the spinner stuck in isChecking.
+                                    throw e
+                                } catch (_: UpdateCheckException.TrackNotSupported) {
+                                    // A failed/unsupported check must not wipe an update that
+                                    // was already found and cached.
+                                    showErrorDialog = updateTrackNotSupported
+                                } catch (_: UpdateCheckException.TunnelActive) {
+                                    showErrorDialog = vpnActiveUpdateCheck
+                                } catch (e: Exception) {
+                                    Log.e("AppSettingsScreen", "checkUpdateAsync failed", e)
+                                    showErrorDialog = e.message
+                                } finally {
+                                    UpdateState.isChecking.value = false
                                 }
-                                UpdateState.isChecking.value = false
                             }
                         },
                     colors =

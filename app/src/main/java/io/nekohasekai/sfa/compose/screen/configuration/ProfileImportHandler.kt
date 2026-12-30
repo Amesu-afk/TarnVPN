@@ -11,6 +11,7 @@ import io.nekohasekai.sfa.database.ProfileManager
 import io.nekohasekai.sfa.database.TypedProfile
 import io.nekohasekai.sfa.utils.ClientConfigSanitizer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -228,7 +229,6 @@ class ProfileImportHandler(private val context: Context) {
     private suspend fun importProfile(content: ProfileContent): ImportResult {
         val typedProfile = TypedProfile()
         val profile = Profile(name = content.name, typed = typedProfile)
-        profile.userOrder = ProfileManager.nextOrder()
 
         when (content.type) {
             Libbox.ProfileTypeLocal -> {
@@ -246,17 +246,22 @@ class ProfileImportHandler(private val context: Context) {
             }
         }
 
-        // Save config file
-        val fileID = ProfileManager.nextFileID()
-        val configDirectory = File(context.filesDir, "configs").also { it.mkdirs() }
-        val configFile = File(configDirectory, "$fileID.json")
-        configFile.writeText(ClientConfigSanitizer.sanitize(content.config))
-        typedProfile.path = configFile.path
+        val sanitized = ClientConfigSanitizer.sanitize(content.config)
+        // Same validation the JSON import path runs before a profile is saved or selected.
+        Libbox.checkConfig(sanitized)
 
-        // Create profile in database and select it
-        ProfileManager.create(profile, andSelect = true)
-
-        return ImportResult.Success(profile)
+        // Id prediction, config write and row creation are one critical section shared with
+        // every other profile writer, and the file is written atomically.
+        val created = ProfileManager.fileMutex.withLock {
+            profile.userOrder = ProfileManager.nextOrder()
+            val fileID = ProfileManager.nextFileID()
+            val configDirectory = File(context.filesDir, "configs").also { it.mkdirs() }
+            val configFile = File(configDirectory, "$fileID.json")
+            typedProfile.path = configFile.path
+            ProfileManager.writeConfigAtomically(configFile, sanitized)
+            ProfileManager.create(profile, andSelect = true)
+        }
+        return ImportResult.Success(created)
     }
 
     private suspend fun importRemoteProfile(name: String, url: String): ImportResult {
@@ -270,22 +275,20 @@ class ProfileImportHandler(private val context: Context) {
                 lastUpdated = Date()
             }
 
-        val profile =
-            Profile(name = name, typed = typedProfile).apply {
-                userOrder = ProfileManager.nextOrder()
-            }
+        val profile = Profile(name = name, typed = typedProfile)
 
-        // Create empty config file for remote profile
-        val fileID = ProfileManager.nextFileID()
-        val configDirectory = File(context.filesDir, "configs").also { it.mkdirs() }
-        val configFile = File(configDirectory, "$fileID.json")
-        configFile.writeText("{}")
-        typedProfile.path = configFile.path
-
-        // Create profile in database and select it
-        ProfileManager.create(profile, andSelect = true)
-
-        return ImportResult.Success(profile)
+        val created = ProfileManager.fileMutex.withLock {
+            profile.userOrder = ProfileManager.nextOrder()
+            // Create empty config file for remote profile
+            val fileID = ProfileManager.nextFileID()
+            val configDirectory = File(context.filesDir, "configs").also { it.mkdirs() }
+            val configFile = File(configDirectory, "$fileID.json")
+            typedProfile.path = configFile.path
+            ProfileManager.writeConfigAtomically(configFile, "{}")
+            // Create profile in database and select it
+            ProfileManager.create(profile, andSelect = true)
+        }
+        return ImportResult.Success(created)
     }
 
     private fun readBytesLimited(uri: Uri): ByteArray? {
@@ -387,21 +390,21 @@ class ProfileImportHandler(private val context: Context) {
                 Profile(
                     name = profileName.ifEmpty { "Imported Profile" },
                     typed = typedProfile,
-                ).apply {
-                    userOrder = ProfileManager.nextOrder()
-                }
+                )
 
-            // Save the configuration file
-            val fileID = ProfileManager.nextFileID()
-            val configDirectory = File(context.filesDir, "configs").also { it.mkdirs() }
-            val configFile = File(configDirectory, "$fileID.json")
-            configFile.writeText(sanitized)
-            typedProfile.path = configFile.path
+            val created = ProfileManager.fileMutex.withLock {
+                profile.userOrder = ProfileManager.nextOrder()
+                // Save the configuration file
+                val fileID = ProfileManager.nextFileID()
+                val configDirectory = File(context.filesDir, "configs").also { it.mkdirs() }
+                val configFile = File(configDirectory, "$fileID.json")
+                typedProfile.path = configFile.path
+                ProfileManager.writeConfigAtomically(configFile, sanitized)
+                // Create profile in database and select it
+                ProfileManager.create(profile, andSelect = true)
+            }
 
-            // Create profile in database and select it
-            ProfileManager.create(profile, andSelect = true)
-
-            ImportResult.Success(profile)
+            ImportResult.Success(created)
         } catch (e: Exception) {
             ImportResult.Error(e.message ?: "Unknown error importing JSON configuration")
         }

@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.sfa.R
+import io.nekohasekai.sfa.WorkingDirectory
 import io.nekohasekai.sfa.compose.topbar.OverrideTopBar
 import io.nekohasekai.sfa.database.Settings
 import io.nekohasekai.sfa.ktx.clipboardText
@@ -91,7 +92,7 @@ fun CoreSettingsScreen(navController: NavController) {
     // Calculate data size on launch
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
-            val filesDir = context.getExternalFilesDir(null) ?: context.filesDir
+            val filesDir = WorkingDirectory.resolve(context)
             val size =
                 filesDir.walkTopDown()
                     .filter { it.isFile }
@@ -344,7 +345,7 @@ fun CoreSettingsScreen(navController: NavController) {
                     .clip(RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp))
                     .clickable {
                         scope.launch(Dispatchers.IO) {
-                            val filesDir = context.getExternalFilesDir(null) ?: context.filesDir
+                            val filesDir = WorkingDirectory.resolve(context)
                             filesDir.deleteRecursively()
                             filesDir.mkdirs()
 

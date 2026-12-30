@@ -9,11 +9,13 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -118,24 +120,30 @@ fun WorldMapGlyph(
     val columns = GLYPH_LAND_MASK.first().length
     val height = width * rows / columns
     val marker = CountryGeo.markerFor(countryCode)
+    val landColor = if (highlighted) TarnColors.AccentDim else TarnColors.Border
+    val accent = TarnColors.Accent
 
-    Canvas(modifier = modifier.size(width = width, height = height)) {
-        val stepX = size.width / columns
-        val stepY = size.height / rows
-        val radius = (minOf(stepX, stepY) * 0.30f).coerceAtLeast(0.6f)
-
-        drawLandMask(
-            mask = GLYPH_LAND_MASK,
-            color = if (highlighted) TarnColors.AccentDim else TarnColors.Border,
-            radius = radius,
-        )
-
-        if (highlighted && marker != null) {
-            val center = geoOffset(marker, size, columns, rows)
-            // The glyph is too small for rings; the bright dot is the whole signal.
-            drawCircle(color = TarnColors.Accent, radius = radius * 2.4f, center = center)
-        }
-    }
+    // Cache the dot offsets and radii per size; only the bright marker depends on state.
+    Spacer(
+        modifier = modifier
+            .size(width = width, height = height)
+            .drawWithCache {
+                val stepX = size.width / columns
+                val stepY = size.height / rows
+                val radius = (minOf(stepX, stepY) * 0.30f).coerceAtLeast(0.6f)
+                val dots = landDots(GLYPH_LAND_MASK, stepX, stepY)
+                val markerCenter = if (highlighted && marker != null) {
+                    geoOffset(marker, size, columns, rows)
+                } else {
+                    null
+                }
+                val markerRadius = radius * 2.4f
+                onDrawBehind {
+                    dots.forEach { center -> drawCircle(color = landColor, radius = radius, center = center) }
+                    markerCenter?.let { drawCircle(color = accent, radius = markerRadius, center = it) }
+                }
+            },
+    )
 }
 
 /**
@@ -163,17 +171,23 @@ fun WorldMapPanel(
         val height = width / ratio
 
         Box(modifier = Modifier.size(width = width, height = height)) {
-            // Static layer: no animated state is read here, so Compose does not repaint
-            // fifteen hundred dots sixty times a second for the pin's pulse.
-            Canvas(modifier = Modifier.matchParentSize()) {
-                drawGraticule(columns = columns, rows = rows)
-                drawLandMask(
-                    mask = PANEL_LAND_MASK,
-                    color = TarnColors.AccentDim.copy(alpha = 0.85f),
-                    radius = (minOf(size.width / columns, size.height / rows) * 0.30f)
-                        .coerceAtLeast(0.6f),
-                )
-            }
+            // Static layer: cached geometry and dot positions; no animated state is read here,
+            // so the pin's pulse does not repaint the whole map every frame.
+            val landColor = TarnColors.AccentDim.copy(alpha = 0.85f)
+            Spacer(
+                modifier = Modifier
+                    .matchParentSize()
+                    .drawWithCache {
+                        val stepX = size.width / columns
+                        val stepY = size.height / rows
+                        val radius = (minOf(stepX, stepY) * 0.30f).coerceAtLeast(0.6f)
+                        val dots = landDots(PANEL_LAND_MASK, stepX, stepY)
+                        onDrawBehind {
+                            drawGraticule(columns = columns, rows = rows)
+                            dots.forEach { center -> drawCircle(color = landColor, radius = radius, center = center) }
+                        }
+                    },
+            )
             if (marker != null) {
                 MapPin(
                     marker = marker,
@@ -207,21 +221,15 @@ private fun DrawScope.drawGraticule(columns: Int, rows: Int) {
     }
 }
 
-private fun DrawScope.drawLandMask(mask: List<String>, color: Color, radius: Float) {
-    val rows = mask.size
-    val columns = mask.first().length
-    val stepX = size.width / columns
-    val stepY = size.height / rows
+private fun landDots(mask: List<String>, stepX: Float, stepY: Float): List<Offset> {
+    val dots = ArrayList<Offset>(1200)
     mask.forEachIndexed { row, line ->
         line.forEachIndexed { column, cell ->
             if (cell != '#') return@forEachIndexed
-            drawCircle(
-                color = color,
-                radius = radius,
-                center = Offset(column * stepX + stepX / 2f, row * stepY + stepY / 2f),
-            )
+            dots.add(Offset(column * stepX + stepX / 2f, row * stepY + stepY / 2f))
         }
     }
+    return dots
 }
 
 /**

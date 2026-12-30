@@ -1,0 +1,15 @@
+title = "TarnVPN gitleaks config"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "tarn-signing-passwords"
+description = "Android signing password stored in a properties file"
+path = '''(?i)(local\.properties|gradle\.properties|keystore\.properties)$'''
+regex = '''(?i)(KEYSTORE_PASS|ALIAS_PASS|KEY_PASSWORD|STORE_PASSWORD)\s*[:=]\s*\S+'''
+
+[[rules]]
+id = "tarn-local-properties-env"
+description = "Base64 LOCAL_PROPERTIES blob used for CI signing"
+regex = '''LOCAL_PROPERTIES\s*[:=]\s*[A-Za-z0-9+/=]{40,}'''

@@ -89,6 +89,61 @@ class QRSDecoderTest {
         assertTrue(result.error != null)
     }
 
+    @Test
+    fun `excessive degree and pending bookkeeping are bounded`() {
+        val degree = QRSConstants.MAX_DEGREE + 1
+        val hugeDegreeFrame = frame(
+            totalBlocks = 1000,
+            compressedSize = 500,
+            indices = IntArray(degree) { it },
+        )
+        assertNull(QRSDecoder().processFrame(hugeDegreeFrame))
+
+        val codec = LubyCodec(QRSConstants.DEFAULT_SLICE_SIZE)
+        val state = codec.createDecodingState(
+            LubyCodec.EncodedBlock(
+                degree = 2,
+                indices = intArrayOf(0, 1),
+                totalBlocks = 10_000,
+                compressedSize = 5_000_000,
+                checksum = 1,
+                data = ByteArray(QRSConstants.DEFAULT_SLICE_SIZE),
+            ),
+        )
+        val attempts = LubyCodec.MAX_PENDING_BLOCKS + 100
+        for (i in 2 until 2 + attempts) {
+            val block = LubyCodec.EncodedBlock(
+                degree = 2,
+                indices = intArrayOf(0, i),
+                totalBlocks = 10_000,
+                compressedSize = 5_000_000,
+                checksum = 1,
+                data = ByteArray(QRSConstants.DEFAULT_SLICE_SIZE),
+            )
+            codec.processBlock(state, block)
+        }
+        assertTrue(state.blockKeyMap.size <= LubyCodec.MAX_PENDING_BLOCKS)
+    }
+
+    @Test
+    fun `processed frame fingerprints stay bounded`() {
+        val decoder = QRSDecoder()
+        val total = QRSDecoder.MAX_PROCESSED_HASHES + 100
+        for (i in 0 until total) {
+            val data = ByteArray(QRSConstants.MIN_SLICE_SIZE) { (it + i).toByte() }
+            val payload = frame(
+                totalBlocks = 2,
+                compressedSize = QRSConstants.MIN_SLICE_SIZE * 2,
+                indices = intArrayOf(0, 1),
+                checksum = 1,
+                dataSize = QRSConstants.MIN_SLICE_SIZE,
+                data = data,
+            )
+            decoder.processFrame(payload)
+        }
+        assertTrue(decoder.processedHashCount <= QRSDecoder.MAX_PROCESSED_HASHES)
+    }
+
     private fun feedSystematicFrames(decoder: QRSDecoder, original: ByteArray, compressed: ByteArray): QRSDecoder.DecodeProgress {
         val sliceSize = QRSConstants.DEFAULT_SLICE_SIZE
         val totalBlocks = (compressed.size + sliceSize - 1) / sliceSize

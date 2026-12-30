@@ -10,7 +10,11 @@ import java.net.URL
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
-class HTTPClient(private val agent: String = userAgent) : Closeable {
+class HTTPClient(
+    private val agent: String = userAgent,
+    /** Unit tests serve HTTPS on 127.0.0.1; production always rejects private/loopback hosts. */
+    private val allowPrivateHosts: Boolean = false,
+) : Closeable {
     companion object {
         private val deadlines = ScheduledThreadPoolExecutor(1) { runnable ->
             Thread(runnable, "TarnHttpDeadline").apply { isDaemon = true }
@@ -84,6 +88,7 @@ class HTTPClient(private val agent: String = userAgent) : Closeable {
         }
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         var target = URL(url)
+        UrlGuard.validateBasicTarget(target)
         require(target.protocol.equals("https", ignoreCase = true)) { "HTTPS required" }
         val original = target
         repeat(6) {
@@ -114,6 +119,11 @@ class HTTPClient(private val agent: String = userAgent) : Closeable {
                 if (status in listOf(301, 302, 303, 307, 308)) {
                     val next = URL(target, connection.getHeaderField("Location") ?: error("Missing redirect location"))
                     require(next.protocol.equals("https", ignoreCase = true)) { "Insecure HTTP redirect" }
+                    if (allowPrivateHosts) {
+                        UrlGuard.validateBasicTarget(next)
+                    } else {
+                        UrlGuard.validateRedirectTarget(next)
+                    }
                     target = next
                     return@repeat
                 }

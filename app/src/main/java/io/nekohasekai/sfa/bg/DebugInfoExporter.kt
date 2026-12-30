@@ -20,6 +20,7 @@ import java.util.zip.ZipOutputStream
 object DebugInfoExporter {
     private const val TAG = "DebugInfoExporter"
     private const val BUFFER_SIZE = 128 * 1024
+    private const val MAX_REDACTED_LOG_CHARS = 32 * 1024 * 1024
 
     fun export(context: Context, outputPath: String, packageName: String): String {
         Log.i(TAG, "export start: output=$outputPath, package=$packageName")
@@ -126,12 +127,12 @@ object DebugInfoExporter {
 
     private fun addLogEntries(zip: ZipOutputStream, warnings: MutableList<String>, context: Context): Int {
         var count = 0
-        if (streamCommandToZip(zip, "logs/logcat.txt", warnings, listOf("logcat", "-d", "-b", "all")) != null) count++
-        if (streamCommandToZip(zip, "logs/dmesg.txt", warnings, listOf("dmesg")) != null) count++
+        if (streamCommandToZip(zip, "logs/logcat.txt", warnings, listOf("logcat", "-d", "-b", "all"), redact = true) != null) count++
+        if (streamCommandToZip(zip, "logs/dmesg.txt", warnings, listOf("dmesg"), redact = true) != null) count++
         val serviceLogsResult = HookErrorClient.query(context)
         if (serviceLogsResult.logs.isNotEmpty()) {
             val formatted = formatLogEntries(serviceLogsResult.logs)
-            addTextEntry(zip, "logs/service_logs.txt", formatted)
+            addTextEntry(zip, "logs/service_logs.txt", ConfigRedaction.redactLogText(formatted))
             count++
         } else if (serviceLogsResult.failure != null) {
             warnings.add("service logs: ${serviceLogsResult.failure}${serviceLogsResult.detail?.let { " ($it)" } ?: ""}")
@@ -141,7 +142,9 @@ object DebugInfoExporter {
             val files = lspdDir.listFiles() ?: emptyArray()
             for (file in files) {
                 if (!file.isFile) continue
-                if (addFileEntry(zip, file, "logs/lspd/${file.name}", warnings)) count++
+                val content = runCatching { file.readText() }.getOrNull() ?: continue
+                addTextEntry(zip, "logs/lspd/${file.name}", ConfigRedaction.redactLogText(content.take(MAX_REDACTED_LOG_CHARS)))
+                count++
             }
         } else {
             warnings.add("lspd logs not found: /data/adb/lspd/log")
@@ -260,17 +263,33 @@ object DebugInfoExporter {
         entryName: String,
         warnings: MutableList<String>,
         command: List<String>,
+        redact: Boolean = false,
     ): CommandResult? = try {
         val process = ProcessBuilder(command).redirectErrorStream(true).start()
         zip.putNextEntry(ZipEntry(entryName))
         var bytes = 0L
         process.inputStream.use { input ->
-            val buffer = ByteArray(BUFFER_SIZE)
-            while (true) {
-                val read = input.read(buffer)
-                if (read <= 0) break
-                zip.write(buffer, 0, read)
-                bytes += read
+            if (redact) {
+                // Free-form logcat/dmesg can carry tokens, app URLs and share links; mask
+                // them before the export leaves the device. The size cap keeps a huge ring
+                // buffer from producing an unbounded archive.
+                input.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                    lines.forEach { line ->
+                        val masked = ConfigRedaction.redactLogText(line)
+                        val encoded = (masked + "\n").toByteArray(Charsets.UTF_8)
+                        if (bytes + encoded.size > MAX_REDACTED_LOG_CHARS) return@useLines
+                        zip.write(encoded)
+                        bytes += encoded.size
+                    }
+                }
+            } else {
+                val buffer = ByteArray(BUFFER_SIZE)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    zip.write(buffer, 0, read)
+                    bytes += read
+                }
             }
         }
         zip.closeEntry()

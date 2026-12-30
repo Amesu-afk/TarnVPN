@@ -2,6 +2,7 @@ package io.nekohasekai.sfa.utils
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.InetAddress
 
 /**
  * Fail-closed validation for profiles that do not come from Tarn's own generator.
@@ -16,9 +17,20 @@ import org.json.JSONObject
  * allowing a sanitizer/core interpretation mismatch.
  */
 object ClientConfigSanitizer {
-    private val IPV4 = Regex("^\\d{1,3}(?:\\.\\d{1,3}){3}$")
+    private val IPV4 = Regex("^(?:\\d{1,3}\\.){3}\\d{1,3}$")
+    private val NUMERIC_SEGMENT = Regex("^\\d{1,3}$")
+    private val IPV6_LITERAL = Regex("^[0-9A-Fa-f:.]+$")
 
-    fun sanitize(configJson: String): String {
+    /** Matchers narrow enough that a rule sending them direct cannot bypass the whole VPN. */
+    private val ROUTE_RULE_NARROW_KEYS = setOf(
+        "domain", "domain_suffix", "domain_keyword", "domain_regex", "geosite",
+        "geoip", "source_geoip", "ip_cidr", "source_ip_cidr", "ip_is_private",
+        "port", "port_range", "source_port", "source_port_range",
+        "process_name", "package_name", "user", "rule_set", "query_type",
+        "domain_type", "method", "host", "path", "protocol",
+    )
+
+    fun sanitize(configJson: String, requireTun: Boolean = false): String {
         val config = JSONObject(configJson)
         canonicalizeKey(config, "experimental")?.let {
             val experimental = config.optJSONObject(it)
@@ -50,20 +62,41 @@ object ClientConfigSanitizer {
             // it when the user explicitly turns DNS protection off in settings, which
             // is informed consent, unlike a raw profile silently choosing it.
         }
+        canonicalizeKey(config, "log")?.let {
+            val log = config.optJSONObject(it)
+                ?: throw IllegalArgumentException("log must be an object")
+            // A profile must not redirect the core's log somewhere of its choosing — that
+            // path could overwrite the app's own configs or subscriptions.
+            removeKey(log, "output")
+        }
         canonicalizeKey(config, "route")?.let {
             val route = config.optJSONObject(it)
                 ?: throw IllegalArgumentException("route must be an object")
+            val directTags = directOutboundTags(config)
             // A raw/remote profile whose default route is direct would show
             // "Connected" while every byte bypasses the tunnel. The managed
             // generator never emits this (its final is the proxy/tag).
-            if (stringValue(route, "final").equals("direct", ignoreCase = true)) {
+            if (isDirectTarget(stringValue(route, "final"), directTags)) {
                 throw IllegalArgumentException("route.final=direct is not allowed in client profiles")
+            }
+            validateRouteRules(route, directTags)
+            singleKey(route, "rule_set")?.let { key ->
+                val sets = route.optJSONArray(key)
+                    ?: throw IllegalArgumentException("route.rule_set must be an array")
+                for (index in 0 until sets.length()) {
+                    val set = sets.optJSONObject(index)
+                        ?: throw IllegalArgumentException("route.rule_set entries must be objects")
+                    if (stringValue(set, "url").isNotBlank() || stringValue(set, "path").isNotBlank()) {
+                        throw IllegalArgumentException("External route.rule_set is not allowed in client profiles")
+                    }
+                }
             }
             // Hostname endpoints must resolve via the detected interface, not the
             // system resolver, or the endpoint hostname leaks before connect.
             replaceKey(route, "auto_detect_interface", true)
         }
         stripInsecureKeys(config)
+        var hasTunInbound = false
         canonicalizeKey(config, "inbounds")?.let {
             val inbounds = config.optJSONArray(it)
                 ?: throw IllegalArgumentException("inbounds must be an array")
@@ -71,7 +104,10 @@ object ClientConfigSanitizer {
                 val inbound = inbounds.optJSONObject(index)
                     ?: throw IllegalArgumentException("inbounds entries must be objects")
                 when (stringValue(inbound, "type")) {
-                    "tun" -> validateTun(inbound)
+                    "tun" -> {
+                        validateTun(inbound)
+                        hasTunInbound = true
+                    }
                     "socks" -> validateAppProxy(inbound)
                     else -> throw IllegalArgumentException(
                         "Unsupported inbound type '${stringValue(inbound, "type")}': only TUN and app-proxy are allowed",
@@ -79,7 +115,50 @@ object ClientConfigSanitizer {
                 }
             }
         }
+        if (requireTun && !hasTunInbound) {
+            // A VPN-service profile without a TUN inbound would start "Connected" while
+            // capturing nothing — reject it instead of pretending protection exists.
+            throw IllegalArgumentException("A VPN profile requires a TUN inbound")
+        }
         return config.toString(2)
+    }
+
+    private fun directOutboundTags(config: JSONObject): Set<String> {
+        val tags = mutableSetOf("direct", "block")
+        val outbounds = config.optJSONArray("outbounds") ?: return tags
+        for (index in 0 until outbounds.length()) {
+            val outbound = outbounds.optJSONObject(index) ?: continue
+            val type = stringValue(outbound, "type").lowercase()
+            if (type == "direct" || type == "block") {
+                val tag = stringValue(outbound, "tag")
+                if (tag.isNotEmpty()) tags += tag
+            }
+        }
+        return tags
+    }
+
+    private fun isDirectTarget(tag: String, directTags: Set<String>): Boolean = tag.equals("direct", ignoreCase = true) ||
+        tag.equals("block", ignoreCase = true) ||
+        tag in directTags
+
+    private fun validateRouteRules(route: JSONObject, directTags: Set<String>) {
+        val key = singleKey(route, "rules") ?: return
+        val rules = route.optJSONArray(key)
+            ?: throw IllegalArgumentException("route.rules must be an array")
+        for (index in 0 until rules.length()) {
+            val rule = rules.optJSONObject(index)
+                ?: throw IllegalArgumentException("route.rules entries must be objects")
+            val target = stringValue(rule, "outbound")
+            if (target.isEmpty() || !isDirectTarget(target, directTags)) continue
+            val logical = singleKey(rule, "rules") != null || singleKey(rule, "mode") != null
+            val narrowed = !logical && !booleanValue(rule, "invert") &&
+                ROUTE_RULE_NARROW_KEYS.any { matcher -> singleKey(rule, matcher) != null }
+            if (!narrowed) {
+                throw IllegalArgumentException(
+                    "route.rules may not send broad traffic to '$target' in a client profile",
+                )
+            }
+        }
     }
 
     private fun validateTun(inbound: JSONObject) {
@@ -100,9 +179,9 @@ object ClientConfigSanitizer {
         var hasIpv4 = false
         var hasIpv6 = false
         for (index in 0 until addresses.length()) {
-            val address = addresses.optString(index).substringBefore('/')
-            hasIpv4 = hasIpv4 || IPV4.matches(address)
-            hasIpv6 = hasIpv6 || address.contains(':')
+            val address = addresses.optString(index).trim().substringBefore('/')
+            hasIpv4 = hasIpv4 || isValidIpv4(address)
+            hasIpv6 = hasIpv6 || isValidIpv6(address)
         }
         if (!hasIpv4 || !hasIpv6) {
             throw IllegalArgumentException("TUN inbound must include both IPv4 and IPv6 addresses")
@@ -119,14 +198,51 @@ object ClientConfigSanitizer {
             val excludes = inbound.optJSONArray(key)
                 ?: throw IllegalArgumentException("route_exclude_address must be an array")
             for (index in 0 until excludes.length()) {
-                val entry = excludes.optString(index)
-                val prefixLen = entry.substringAfter('/', "").toIntOrNull()
-                if (entry == "0.0.0.0/0" || entry == "::/0" || (prefixLen != null && prefixLen < 8)) {
-                    throw IllegalArgumentException(
-                        "route_exclude_address entry '$entry' is too broad for a client profile",
-                    )
-                }
+                validateExcludeAddress(excludes.optString(index))
             }
+        }
+    }
+
+    private fun validateExcludeAddress(raw: String) {
+        val entry = raw.trim()
+        val slash = entry.indexOf('/')
+        val address: String
+        val prefix: Int
+        if (slash >= 0) {
+            address = entry.substring(0, slash)
+            val prefixText = entry.substring(slash + 1)
+            if (!NUMERIC_SEGMENT.matches(prefixText)) {
+                throw IllegalArgumentException("route_exclude_address entry '$raw' has an invalid prefix")
+            }
+            prefix = prefixText.toInt()
+        } else {
+            address = entry
+            prefix = if (isValidIpv4(address)) 32 else 128
+        }
+        val maxPrefix = when {
+            isValidIpv4(address) -> 32
+            isValidIpv6(address) -> 128
+            else -> throw IllegalArgumentException("route_exclude_address entry '$raw' is not an IP address or CIDR")
+        }
+        if (prefix < 0 || prefix > maxPrefix) {
+            throw IllegalArgumentException("route_exclude_address entry '$raw' has an out-of-range prefix")
+        }
+        if (prefix < 8) {
+            throw IllegalArgumentException("route_exclude_address entry '$raw' is too broad for a client profile")
+        }
+    }
+
+    private fun isValidIpv4(value: String): Boolean {
+        if (!IPV4.matches(value)) return false
+        return value.split('.').all { part -> part.toInt() in 0..255 }
+    }
+
+    private fun isValidIpv6(value: String): Boolean {
+        if (!value.contains(':') || !IPV6_LITERAL.matches(value)) return false
+        return try {
+            InetAddress.getByName(value).address.size == 16
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -137,7 +253,7 @@ object ClientConfigSanitizer {
      * certificate validation would let a hostile provider MITM the tunnel.
      * Endpoints with valid certificates are unaffected.
      */
-    private fun stripInsecureKeys(node: Any?) {
+    internal fun stripInsecureKeys(node: Any?) {
         when (node) {
             is JSONObject -> {
                 val keys = node.keys().asSequence().toList()

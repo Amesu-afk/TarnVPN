@@ -4,6 +4,17 @@
 на странице релиза GitHub. Здесь — короткая история для тех, кто читает
 репозиторий, а не вкладку Releases.
 
+## 1.14.5 — 2026-12-29
+
+- Крупный релиз по итогам аудита: устойчивый импорт подписок (лимиты, `%3D` в `ss://`, Reality с неизвестным `fp` получает поддерживаемый uTLS, backoff автообновления, доверие `tarn_alt_ip`), строгая проверка чужих конфигов и SSRF-гарды.
+- Рабочий каталог, crash/OOM-отчёты перенесены во внутреннее хранилище; усилена редакция логов/отчётов, `FLAG_SECURE` для JSON-редактора, QR и clipboard.
+- VPN-сервис: исправлен дедлок `onRevoke`, гонки `stopSelf`/быстрого reconnect, загрузка/плитка/сон, синхронный `Libbox.setup`, watchdog 90 с, per-app include/exclude.
+- Обновления: GitHub-сравнение по `versionCode`, честное состояние FDroid при VPN, отмена скачивания APK и очистка старого файла.
+- Оптимизации: настройки в памяти без Room на main, отложенный `probeAll`, мемоизация и `WorldMap.drawWithCache`, глубокое копирование JSON, ускоренный repatch.
+- CI/подпись: Actions по SHA, `CORE_COMMIT`, `spotlessCheck`, сборка всех release-вариантов без подписи + `lintOtherRelease`, `shrinkResources`, debug без release-ключа, пароли подписи вне дерева проекта, тесты без `isReturnDefaultValues`.
+- Безопасность/хвосты: `ApkValidation` учитывает v3 rotation lineage, убраны мёртвые location-разрешения/UI и `src/github`-манифест, чистятся временные архивы и старые кэши диагностики/share/debug.
+- `versionCode=784`, `CONFIG_GENERATION=22`; ядро `v1.14.3-tarnvpn-core`.
+
 ## 1.14.2 — 2026-11-29
 
 - Исправлен обход split tunneling: приложение вне туннеля не получает внешний IP VPN-сервера (`vpnIp=null`, `bypass.detected=false`).

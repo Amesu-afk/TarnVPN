@@ -67,6 +67,9 @@ class TarnSubscriptionsViewModel : ViewModel() {
         }
     }
 
+    /** Called after a foreground auto-refresh rewrote profiles, so a running service reloads. */
+    var onAutoRefreshed: (suspend () -> Unit)? = null
+
     private fun refreshDue() {
         viewModelScope.launch {
             val refreshed = runCatching {
@@ -74,7 +77,12 @@ class TarnSubscriptionsViewModel : ViewModel() {
                     SubscriptionFetcher.fetch(url)
                 }
             }.getOrDefault(0)
-            if (refreshed > 0) reload()
+            if (refreshed > 0) {
+                reload()
+                // A rotated subscription link/key must reach the active tunnel too, not just
+                // the server list: the manual refresh path already reloads the service.
+                onAutoRefreshed?.invoke()
+            }
         }
     }
 
@@ -147,7 +155,8 @@ class TarnSubscriptionsViewModel : ViewModel() {
     }
 
     fun setAutoUpdate(id: String, enabled: Boolean) {
-        // Optimistic: flip the row now, persist underneath.
+        // Optimistic: flip the row now, persist underneath, then re-read the stored value so a
+        // silently-ignored toggle (e.g. a SAF document can't be polled) snaps back to reality.
         _uiState.update { state ->
             state.copy(
                 subscriptions = state.subscriptions.map { view ->
@@ -161,6 +170,10 @@ class TarnSubscriptionsViewModel : ViewModel() {
         }
         viewModelScope.launch {
             runCatching { TarnServerRepository.setSubscriptionAutoUpdate(id, enabled) }
+                .onFailure { error ->
+                    _uiState.update { it.copy(error = error.message ?: error.javaClass.simpleName) }
+                }
+            reload()
         }
     }
 

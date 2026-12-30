@@ -11,16 +11,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import io.nekohasekai.sfa.R
+import io.nekohasekai.sfa.ktx.copySensitiveText
 
 @Composable
 fun SelectableMessageDialog(title: String, message: String, onDismiss: () -> Unit) {
-    val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     val copiedToClipboard = stringResource(R.string.copied_to_clipboard)
     val scrollState = rememberScrollState()
@@ -41,7 +39,7 @@ fun SelectableMessageDialog(title: String, message: String, onDismiss: () -> Uni
         dismissButton = {
             TextButton(
                 onClick = {
-                    clipboard.setText(AnnotatedString(message))
+                    copySensitiveText(message)
                     Toast.makeText(context, copiedToClipboard, Toast.LENGTH_SHORT).show()
                 },
             ) {

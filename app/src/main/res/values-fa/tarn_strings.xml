@@ -110,6 +110,7 @@
     <string name="tarn_direct_domains_invalid">دامنه‌ای پیدا نشد. چیزی مانند example.com وارد کنید.</string>
     <string name="tarn_direct_domains_remove">برداشتن</string>
     <string name="tarn_shield_dns_tunnel">DNS از طریق VPN</string>
+    <string name="tarn_shield_dns_tunnel_auto_desc">خودکار: درخواست‌های CDN ویدیو مستقیماً و بدون عبور از VPN انجام می‌شوند</string>
     <string name="tarn_shield_dns_tunnel_desc">روشن: DNS از تونل می‌گذرد، بنابراین آزمون نشت DNS منطقه خروجی را نشان می‌دهد، اما جست‌وجوها زیر بار کندترند. خاموش: DNS مستقیم و سریع (همچنان رمزگذاری‌شده)، اما آزمون منطقه واقعی شما را نشان می‌دهد.</string>
     <string name="tarn_shield_ipv6">IPv6</string>
     <string name="tarn_shield_ipv6_desc">ترافیک IPv6 را از تونل عبور دهید</string>
@@ -240,6 +241,7 @@
         <item quantity="other">%1$d روز پیش به‌روزرسانی شد</item>
     </plurals>
     <string name="tarn_update_not_configured">بررسی به‌روزرسانی در این ساخت هنوز تنظیم نشده است.</string>
+    <string name="tarn_update_vpn_active">برای بررسی به‌روزرسانی، VPN را خاموش کنید.</string>
     <string name="tarn_apply_failed">تغییر روی VPN در حال اجرا اعمال نشد.</string>
 
     <string name="tarn_ru_direct_database_updated">پایگاه خدمات روسی به‌روزرسانی شد: %1$d دامنه</string>

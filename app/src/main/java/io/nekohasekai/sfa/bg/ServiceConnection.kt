@@ -14,9 +14,6 @@ import io.nekohasekai.sfa.constant.Action
 import io.nekohasekai.sfa.constant.Alert
 import io.nekohasekai.sfa.constant.Status
 import io.nekohasekai.sfa.database.Settings
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 
 class ServiceConnection(private val context: Context, callback: Callback, private val register: Boolean = true) : ServiceConnection {
     companion object {
@@ -32,12 +29,8 @@ class ServiceConnection(private val context: Context, callback: Callback, privat
     val status get() = service?.status?.let { Status.values()[it] } ?: Status.Stopped
 
     fun connect() {
-        val intent =
-            runBlocking {
-                withContext(Dispatchers.IO) {
-                    Intent(context, Settings.serviceClass()).setAction(Action.SERVICE)
-                }
-            }
+        if (bound) return
+        val intent = Intent(context, Settings.serviceClass()).setAction(Action.SERVICE)
         bound = context.bindService(intent, this, AppCompatActivity.BIND_AUTO_CREATE)
         Log.d(TAG, "request connect bound=$bound")
     }
@@ -84,6 +77,7 @@ class ServiceConnection(private val context: Context, callback: Callback, privat
         service = null
         try {
             current?.unregisterCallback(callback)
+            callback.onServiceStatusChanged(Status.Stopped.ordinal)
         } catch (e: RemoteException) {
             Log.e(TAG, "cleanup service connection", e)
         }

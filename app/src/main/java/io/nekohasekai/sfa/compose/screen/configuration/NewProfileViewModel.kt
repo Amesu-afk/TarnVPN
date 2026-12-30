@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
@@ -270,15 +271,7 @@ class NewProfileViewModel(application: Application) : AndroidViewModel(applicati
                 type = TypedProfile.Type.Local
             }
 
-        val profile =
-            Profile(name = state.name, typed = typedProfile).apply {
-                userOrder = ProfileManager.nextOrder()
-            }
-
-        val fileID = ProfileManager.nextFileID()
-        val configDirectory = File(context.filesDir, "configs").also { it.mkdirs() }
-        val configFile = File(configDirectory, "$fileID.json")
-        typedProfile.path = configFile.path
+        val profile = Profile(name = state.name, typed = typedProfile)
 
         // Get config content
         val configContent =
@@ -312,11 +305,9 @@ class NewProfileViewModel(application: Application) : AndroidViewModel(applicati
                             val sourceURL = uri.toString()
                             when {
                                 uri.scheme.equals("content", ignoreCase = true) -> {
-                                    val inputStream = context.contentResolver.openInputStream(uri) as InputStream
-                                    inputStream.use { it.bufferedReader().readText() }
-                                }
-                                uri.scheme.equals("file", ignoreCase = true) -> {
-                                    File(Uri.parse(sourceURL).path!!).readText()
+                                    val inputStream = context.contentResolver.openInputStream(uri)
+                                        ?: throw IllegalArgumentException(context.getString(R.string.error_empty_file))
+                                    inputStream.use { String(readProfileBytes(it)) }
                                 }
                                 isHttpsUri(uri) -> {
                                     HTTPClient().use { it.getString(sourceURL) }
@@ -335,12 +326,19 @@ class NewProfileViewModel(application: Application) : AndroidViewModel(applicati
         // Validate config
         val sanitized = ClientConfigSanitizer.sanitize(configContent)
         Libbox.checkConfig(sanitized)
-        configFile.writeText(sanitized)
 
-        // Create profile in database and select it
-        ProfileManager.create(profile, andSelect = true)
-
-        return profile
+        // Id prediction, config write and row creation are one critical section shared with
+        // every other profile writer, and the file is written atomically.
+        return ProfileManager.fileMutex.withLock {
+            profile.userOrder = ProfileManager.nextOrder()
+            val fileID = ProfileManager.nextFileID()
+            val configDirectory = File(context.filesDir, "configs").also { it.mkdirs() }
+            val configFile = File(configDirectory, "$fileID.json")
+            typedProfile.path = configFile.path
+            ProfileManager.writeConfigAtomically(configFile, sanitized)
+            // Create profile in database and select it
+            ProfileManager.create(profile, andSelect = true)
+        }
     }
 
     private suspend fun createRemoteProfile(state: NewProfileUiState): Profile {
@@ -358,36 +356,33 @@ class NewProfileViewModel(application: Application) : AndroidViewModel(applicati
                 lastUpdated = Date()
             }
 
-        val profile =
-            Profile(name = state.name, typed = typedProfile).apply {
-                userOrder = ProfileManager.nextOrder()
-            }
-
-        val fileID = ProfileManager.nextFileID()
-        val configDirectory = File(context.filesDir, "configs").also { it.mkdirs() }
-        val configFile = File(configDirectory, "$fileID.json")
-        typedProfile.path = configFile.path
+        val profile = Profile(name = state.name, typed = typedProfile)
 
         // Fetch initial config - this MUST succeed for remote profiles
         val content = HTTPClient().use { it.getString(remoteUrl) }
         val configContent = ClientConfigSanitizer.sanitize(content)
         Libbox.checkConfig(configContent)
 
-        configFile.writeText(configContent)
-
-        // Create profile in database and select it
-        ProfileManager.create(profile, andSelect = true)
+        val created = ProfileManager.fileMutex.withLock {
+            profile.userOrder = ProfileManager.nextOrder()
+            val fileID = ProfileManager.nextFileID()
+            val configDirectory = File(context.filesDir, "configs").also { it.mkdirs() }
+            val configFile = File(configDirectory, "$fileID.json")
+            typedProfile.path = configFile.path
+            ProfileManager.writeConfigAtomically(configFile, configContent)
+            // Create profile in database and select it
+            ProfileManager.create(profile, andSelect = true)
+        }
 
         // Reconfigure updater if auto-update is enabled
         if (state.autoUpdate) {
             UpdateProfileWork.reconfigureUpdater()
         }
 
-        return profile
+        return created
     }
 
     private fun isSupportedLocalImportUri(uri: Uri): Boolean = uri.scheme.equals("content", ignoreCase = true) ||
-        uri.scheme.equals("file", ignoreCase = true) ||
         isHttpsUri(uri)
 
     private fun isHttpsUrl(url: String): Boolean = isHttpsUri(Uri.parse(url.trim()))

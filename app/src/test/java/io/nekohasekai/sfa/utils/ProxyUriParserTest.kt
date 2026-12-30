@@ -110,6 +110,20 @@ class ProxyUriParserTest {
         assertEquals("firefox", firefox.optJSONObject("tls")!!.optJSONObject("utls")!!.optString("fingerprint"))
     }
 
+    @Test
+    fun `reality replaces an unsupported or missing fingerprint with a supported utls one`() {
+        val unknown = parse("vless://uuid@example.com:443?security=reality&pbk=public&fp=hellofirefox_120")
+        val unknownUtls = unknown.getJSONObject("tls").getJSONObject("utls")
+        assertTrue(unknownUtls.getBoolean("enabled"))
+        assertEquals("chrome", unknownUtls.getString("fingerprint"))
+
+        val missing = parse("vless://uuid@example.com:443?security=reality&pbk=public")
+        assertEquals("chrome", missing.getJSONObject("tls").getJSONObject("utls").getString("fingerprint"))
+
+        val firefox = parse("vless://uuid@example.com:443?security=reality&pbk=public&fp=firefox")
+        assertEquals("firefox", firefox.getJSONObject("tls").getJSONObject("utls").getString("fingerprint"))
+    }
+
     // ---- shadowsocks: legacy plain form (issue #14) -----------------------------------
 
     @Test
@@ -146,6 +160,20 @@ class ProxyUriParserTest {
         val out = parse("ss://${b64("aes-256-gcm:secret")}@example.com:8388")
         assertEquals("aes-256-gcm", out.optString("method"))
         assertEquals("secret", out.optString("password"))
+    }
+
+    @Test
+    fun `decodes sip002 credentials whose base64 padding is percent-encoded`() {
+        // Real link from the issue-14 subscription: the generator URL-encoded the trailing
+        // '=' as %3D in userinfo. Feeding that straight to Base64 rejected the valid server.
+        val out = parse(
+            "ss://MjAyMi1ibGFrZTMtY2hhY2hhMjAtcG9seTEzMDU6eXl3QXV4dWxnaU5PMVQ2STJSeHRHbVJQRkFUTFlIZmpnK0Q5YThQSUsyMD0%3D@54.246.249.138:443#DE",
+        )
+        assertEquals("shadowsocks", out.optString("type"))
+        assertEquals("2022-blake3-chacha20-poly1305", out.optString("method"))
+        assertEquals("yywAuxulgiNO1T6I2RxtGmRPFATLYHfjg+D9a8PIK20=", out.optString("password"))
+        assertEquals("54.246.249.138", out.optString("server"))
+        assertEquals(443, out.optInt("server_port"))
     }
 
     // ---- vmess: standard base64 alphabet (issue #14) -----------------------------------
@@ -427,6 +455,20 @@ class ProxyUriParserTest {
         val out = parse("ss://${b64("aes-256-gcm:secret")}@[2001:db8::1]:8388#IPv6")
         assertEquals("2001:db8::1", out.optString("server"))
         assertEquals(8388, out.optInt("server_port"))
+    }
+
+    @Test
+    fun `IPv6 literals keep bare hosts in every TLS protocol parser`() {
+        val links = listOf(
+            "trojan://secret@[2001:db8::1]:443#Trojan",
+            "hysteria2://secret@[2001:db8::1]:443#Hy2",
+            "tuic://uuid:secret@[2001:db8::1]:443#Tuic",
+            "anytls://secret@[2001:db8::1]:443#AnyTLS",
+        )
+        for (link in links) {
+            val out = parse(link)
+            assertEquals(link, "2001:db8::1", out.optString("server"))
+        }
     }
 
     @Test

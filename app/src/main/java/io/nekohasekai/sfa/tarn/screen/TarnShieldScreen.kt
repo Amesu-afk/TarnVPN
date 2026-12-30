@@ -54,6 +54,8 @@ data class TarnShieldState(
     val dnsProviderName: String = "",
     /** True when DNS is routed through the tunnel (leak test shows the exit, at some speed cost). */
     val dnsThroughVpn: Boolean = false,
+    /** True when the route is the default `auto` (video CDNs bypass the tunnel). */
+    val dnsRouteAuto: Boolean = false,
     /** True when Russian services bypass the tunnel — see [Settings.tarnRuDirect]. */
     val ruDirect: Boolean = true,
     /** How many domains the user added to the direct list themselves. */
@@ -136,7 +138,7 @@ fun TarnShieldScreen(
             TarnPanel {
                 TarnToggleRow(
                     title = stringResource(R.string.tarn_shield_kill_switch),
-                    description = null,
+                    description = stringResource(R.string.tarn_shield_kill_switch_desc),
                     checked = state.killSwitch,
                     onCheckedChange = onKillSwitchChange,
                 )
@@ -155,7 +157,7 @@ fun TarnShieldScreen(
                 TarnRowDivider()
                 TarnToggleRow(
                     title = stringResource(R.string.tarn_shield_dns),
-                    description = null,
+                    description = stringResource(R.string.tarn_shield_dns_desc),
                     checked = state.dnsProtection,
                     onCheckedChange = onDnsProtectionChange,
                 )
@@ -170,7 +172,7 @@ fun TarnShieldScreen(
                 TarnRowDivider()
                 TarnToggleRow(
                     title = stringResource(R.string.tarn_shield_autoconnect),
-                    description = null,
+                    description = stringResource(R.string.tarn_shield_autoconnect_desc),
                     checked = state.autoConnect,
                     onCheckedChange = onAutoConnectChange,
                 )
@@ -181,7 +183,7 @@ fun TarnShieldScreen(
                 // which the Always-on row above is still the only full answer to.
                 TarnToggleRow(
                     title = stringResource(R.string.tarn_shield_watchdog),
-                    description = null,
+                    description = stringResource(R.string.tarn_shield_watchdog_desc),
                     checked = state.watchdog,
                     onCheckedChange = onWatchdogChange,
                 )
@@ -191,7 +193,7 @@ fun TarnShieldScreen(
                 // Always-on VPN is the only thing that can bring it back.
                 TarnToggleRow(
                     title = stringResource(R.string.tarn_shield_boot_autostart),
-                    description = null,
+                    description = stringResource(R.string.tarn_shield_boot_autostart_desc),
                     checked = state.bootAutostart,
                     onCheckedChange = onBootAutostartChange,
                 )
@@ -203,7 +205,7 @@ fun TarnShieldScreen(
             TarnPanel {
                 TarnToggleRow(
                     title = stringResource(R.string.tarn_shield_ru_direct),
-                    description = null,
+                    description = stringResource(R.string.tarn_shield_ru_direct_desc),
                     checked = state.ruDirect,
                     onCheckedChange = onRuDirectChange,
                 )
@@ -227,7 +229,11 @@ fun TarnShieldScreen(
                 TarnRowDivider()
                 TarnToggleRow(
                     title = stringResource(R.string.tarn_shield_dns_tunnel),
-                    description = null,
+                    description = if (state.dnsRouteAuto) {
+                        stringResource(R.string.tarn_shield_dns_tunnel_auto_desc)
+                    } else {
+                        stringResource(R.string.tarn_shield_dns_tunnel_desc)
+                    },
                     checked = state.dnsThroughVpn,
                     onCheckedChange = onDnsThroughVpnChange,
                     enabled = state.dnsProtection,

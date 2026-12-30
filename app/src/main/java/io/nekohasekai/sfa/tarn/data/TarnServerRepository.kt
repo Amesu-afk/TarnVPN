@@ -2,7 +2,6 @@ package io.nekohasekai.sfa.tarn.data
 
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.util.AtomicFile
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.sfa.Application
 import io.nekohasekai.sfa.R
@@ -21,7 +20,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
@@ -60,10 +58,11 @@ object TarnServerRepository {
         get() = Settings.tarnSubscriptionIntervalHours * 60L * 60 * 1000
 
     // One lock for every operation that mutates profile files or rows — repatch, standalone
-    // import, subscription refresh, delete. It serialises writers so two of them never race on
-    // the same config file or on the predicted-next file id. Network fetches happen *before*
-    // the lock is taken so a slow subscription server never blocks a settings toggle.
-    private val mutex = Mutex()
+    // import, subscription refresh, delete, and the plain profile import/update paths in
+    // ProfileManager. It serialises writers so two of them never race on the same config file
+    // or on the predicted-next file id. Network fetches happen *before* the lock is taken
+    // so a slow subscription server never blocks a settings toggle.
+    private val mutex = ProfileManager.fileMutex
 
     // Refresh reads/fetches happen outside [mutex]. A generation per source URL makes a slow
     // older response unable to overwrite a newer one that finished first (manual refresh,
@@ -97,7 +96,7 @@ object TarnServerRepository {
     suspend fun import(input: String, fetch: (String) -> String): ImportOutcome = withContext(Dispatchers.IO) {
         val trimmed = input.trim()
         if (VlessImporter.isHttpsUrl(trimmed)) {
-            importSubscription(trimmed, fetch)
+            importSubscription(normalizeSubscriptionUrl(trimmed), fetch)
         } else {
             val batch = VlessImporter.toSingBoxImportBatch(trimmed, fetch)
             mutex.withLock { writeServerProfiles(batch.servers, subscriptionId = null) }
@@ -159,7 +158,11 @@ object TarnServerRepository {
             autoUpdate = false,
         )
         val body = content()
-        val fetched = VlessImporter.toSingBoxImportBatch(body, fetch)
+        // A picked document is local input; it must never make the app open an HTTP request
+        // just because its text happens to be an https:// URL.
+        val fetched = VlessImporter.toSingBoxImportBatch(body) {
+            error("Network fetch is disabled for local file imports")
+        }
         val serverCount = mutex.withLock {
             if (!isLatestRefresh(url, generation)) return@withLock 0
             applyRefresh(TarnSubscriptionStore.findByUrl(url) ?: subscription, fetched)
@@ -217,8 +220,13 @@ object TarnServerRepository {
         subscriptionId: String,
         fetch: (String) -> String,
     ): ImportOutcome = withContext(Dispatchers.IO) {
-        val subscription = TarnSubscriptionStore.get(subscriptionId)
-            ?: return@withContext ImportOutcome(serverCount = 0, rejectedCount = 0)
+        val subscription = mutex.withLock {
+            TarnSubscriptionStore.get(subscriptionId)?.also { current ->
+                // Stamp the attempt before the network call so a failure also backs off until
+                // the next foreground instead of hammering a dead provider on every app open.
+                TarnSubscriptionStore.upsert(current.copy(lastAttempt = System.currentTimeMillis()))
+            }
+        } ?: return@withContext ImportOutcome(serverCount = 0, rejectedCount = 0)
         val generation = beginRefresh(subscription.url)
         // Network first, outside the lock. A file-backed group (a picked document, not an
         // https subscription) re-reads its document instead of fetching over the network.
@@ -227,7 +235,14 @@ object TarnServerRepository {
         } else {
             { readDocumentText(Application.application.contentResolver, Uri.parse(subscription.url)) }
         }
-        val fetched = VlessImporter.toSingBoxImportBatch(read(), fetch)
+        val isRemote = VlessImporter.isHttpsUrl(subscription.url)
+        val fetched = VlessImporter.toSingBoxImportBatch(read()) { url ->
+            if (isRemote) {
+                fetch(url)
+            } else {
+                error("Network fetch is disabled for local file imports")
+            }
+        }
         val serverCount = mutex.withLock {
             if (!isLatestRefresh(subscription.url, generation)) return@withLock 0
             val current = TarnSubscriptionStore.get(subscriptionId)
@@ -241,10 +256,16 @@ object TarnServerRepository {
         subscription: Subscription,
         fetched: VlessImporter.ImportedServerBatch,
     ): Int = withContext(NonCancellable) {
+        // Parsing a link/conf into a connection key is not free (AWG conf parsing included);
+        // the same link appears both in the fetched batch and in the stored sidecar, so cache
+        // it for this pass instead of walking it twice.
+        val keyCache = HashMap<String, String>()
+        fun keyOf(sourceUri: String): String = keyCache.getOrPut(sourceUri) { connectionKey(sourceUri) }
+
         // Dedup within the fetched batch; a subscription that lists the same endpoint twice
         // must not create two rows. Last occurrence wins, matching a plain overwrite.
         val newByKey = LinkedHashMap<String, VlessImporter.ImportedServer>()
-        fetched.servers.forEach { newByKey[connectionKey(it.sourceUri)] = it }
+        fetched.servers.forEach { newByKey[keyOf(it.sourceUri)] = it }
 
         val existingByKey = LinkedHashMap<String, Profile>()
         var profilesMissingSourceMetadata = 0
@@ -258,7 +279,7 @@ object TarnServerRepository {
                 profilesMissingSourceMetadata++
                 return@forEach
             }
-            existingByKey[connectionKey(source)] = profile
+            existingByKey[keyOf(source)] = profile
         }
 
         // A `.sub` tag without its original share-link sidecar cannot be reconciled safely:
@@ -305,7 +326,7 @@ object TarnServerRepository {
         // build does not support. Those links used to disappear in mapNotNull(), making their
         // former profiles look deliberately removed. Refuse that destructive reconciliation and
         // retain the working list until a clean response arrives.
-        if (TarnSubscriptionSafety.keepExistingProfiles(toRemove.size, fetched.rejectedCount)) {
+        if (TarnSubscriptionSafety.keepExistingProfiles(toRemove.size, fetched.rejectedCount, fetched.truncatedCount)) {
             throw IllegalArgumentException(
                 "Subscription refresh kept ${toRemove.size} existing server(s): " +
                     "${fetched.rejectedCount} link(s) could not be imported.",
@@ -356,7 +377,7 @@ object TarnServerRepository {
         try {
             // Additions happen before deletion so a recoverable write failure never costs the
             // user a known-good server. The rollback below removes only profiles created here.
-            if (toAdd.isNotEmpty()) created = writeServerProfiles(toAdd, subscription.id, persist = false)
+            if (toAdd.isNotEmpty()) created = writeServerProfiles(toAdd, subscription.id, persist = false, validate = false)
 
             rewrites.forEach { rewrite ->
                 appliedRewrites += rewrite
@@ -436,7 +457,10 @@ object TarnServerRepository {
     suspend fun refreshDueSubscriptions(fetch: (String) -> String): Int = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val due = TarnSubscriptionStore.load().filter {
-            it.autoUpdate && VlessImporter.isHttpsUrl(it.url) && now - it.lastUpdated >= autoUpdateIntervalMs
+            it.autoUpdate &&
+                VlessImporter.isHttpsUrl(it.url) &&
+                now - it.lastUpdated >= autoUpdateIntervalMs &&
+                !it.isRetryBackoffActive(now)
         }
         var refreshed = 0
         due.forEach { subscription ->
@@ -483,9 +507,10 @@ object TarnServerRepository {
         configs: List<VlessImporter.ImportedServer>,
         subscriptionId: String?,
         persist: Boolean = true,
+        validate: Boolean = true,
     ): List<Profile> {
         if (configs.isEmpty()) return emptyList()
-        validateConfigs(configs)
+        if (validate) validateConfigs(configs)
         val configDirectory = configDirectory()
         // nextFileID()/nextOrder() predict the row a create() is about to insert by reading
         // MAX(...)+1 — correct for one profile, but not re-queryable mid-batch since none of
@@ -635,8 +660,9 @@ object TarnServerRepository {
      */
     suspend fun repatchSettings(): Unit = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val option = TarnDns.byId(Settings.tarnDnsProvider)
-            val protection = Settings.tarnDnsProtection
+            val connectionSettings = VlessImporter.currentConnectionConfigSettings()
+            val option = connectionSettings.dnsOption
+            val protection = connectionSettings.dnsProtection
             val ipv6 = Settings.tarnIpv6Enabled
             val fragment = Settings.tarnFragmentEnabled
             val quicPolicy = Settings.tarnQuicPolicy
@@ -669,7 +695,7 @@ object TarnServerRepository {
                             // configs (which have none and must not be rewritten).
                             val fromSource = sidecarFile(file).takeIf { it.isFile }
                                 ?.let { runCatching { it.readText() }.getOrNull() }
-                                ?.let(VlessImporter::rebuildConfig)
+                                ?.let { VlessImporter.rebuildConfig(it, connectionSettings) }
                             val patched = fromSource ?: VlessImporter.applySettings(
                                 configJson = current,
                                 option = option,
@@ -690,6 +716,11 @@ object TarnServerRepository {
                                 recordFragment = recordFragment,
                                 tlsFingerprint = tlsFingerprint,
                             ) ?: return@withPermit
+                            // Many settings toggles (log level, test URL for single-server
+                            // profiles) leave a profile's JSON byte-identical. Skip validation
+                            // and the file write in that case instead of rewriting every
+                            // profile and paying for native checkConfig on each toggle.
+                            if (patched == current) return@withPermit
                             // Never replace a working phone profile with JSON rejected by the
                             // bundled core. AtomicFile also restores the old bytes after a crash.
                             Libbox.checkConfig(patched)
@@ -701,20 +732,27 @@ object TarnServerRepository {
         }
     }
 
-    private fun writeAtomically(file: File, content: String) {
-        val atomicFile = AtomicFile(file)
-        val output = atomicFile.startWrite()
-        try {
-            output.write(content.toByteArray(Charsets.UTF_8))
-            atomicFile.finishWrite(output)
-        } catch (exception: Exception) {
-            atomicFile.failWrite(output)
-            throw exception
-        }
-    }
+    private fun writeAtomically(file: File, content: String) = ProfileManager.writeConfigAtomically(file, content)
 
     private fun toEntry(profile: Profile): ServerEntry {
-        val endpoint = readOlcRtcEndpoint(profile) ?: readEndpoint(profile)
+        val file = File(profile.typed.path)
+        val hasSource = sidecarFile(file).isFile
+        // One read and JSON parse per profile serves the endpoint, the insecure badge and
+        // the managed flag; each used to read+parse the same file again.
+        val raw = if (file.isFile) runCatching { file.readText() }.getOrNull() else null
+        val config = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val endpoint = readOlcRtcEndpoint(file, hasSource) ?: readEndpoint(config)
+        val insecure = config != null && config.optJSONArray("outbounds")?.let { outbounds ->
+            (0 until outbounds.length()).any { index ->
+                outbounds.optJSONObject(index)?.optJSONObject("tls")?.optBoolean("insecure") == true
+            }
+        } == true
+        val managed = when {
+            !file.isFile -> true
+            hasSource -> true
+            raw == null -> true
+            else -> VlessImporter.isManagedConfig(raw)
+        }
         val tag = endpoint?.tag?.takeIf { it.isNotBlank() }
             ?: endpoint?.host
             ?: profile.name.lowercase().replace(' ', '-')
@@ -726,49 +764,28 @@ object TarnServerRepository {
             host = endpoint?.host,
             port = endpoint?.port ?: 0,
             protocol = endpoint?.type,
-            managed = isManaged(profile),
-            insecureTls = hasInsecureTls(profile),
+            managed = managed,
+            insecureTls = insecure,
         )
-    }
-
-    /** Any outbound whose TLS skips certificate validation — see [ServerEntry.insecureTls]. */
-    private fun hasInsecureTls(profile: Profile): Boolean = runCatching {
-        val file = File(profile.typed.path)
-        if (!file.isFile) return false
-        val outbounds = JSONObject(file.readText()).optJSONArray("outbounds") ?: return false
-        (0 until outbounds.length()).any { index ->
-            outbounds.optJSONObject(index)?.optJSONObject("tls")?.optBoolean("insecure") == true
-        }
-    }.getOrDefault(false)
-
-    /** Mirrors what [repatchSettings] can actually do with this profile — see [ServerEntry.managed]. */
-    private fun isManaged(profile: Profile): Boolean {
-        val file = File(profile.typed.path)
-        if (!file.isFile) return true
-        if (sidecarFile(file).isFile) return true
-        val current = runCatching { file.readText() }.getOrNull() ?: return true
-        return VlessImporter.isManagedConfig(current)
     }
 
     private data class Endpoint(val tag: String?, val host: String?, val port: Int, val type: String?)
 
     /** olcRTC's real endpoint is negotiated by WebRTC, so a localhost TCP probe is misleading. */
-    private fun readOlcRtcEndpoint(profile: Profile): Endpoint? = runCatching {
-        val file = File(profile.typed.path)
-        val source = sidecarFile(file).takeIf(File::isFile)?.readText()?.trim() ?: return null
+    private fun readOlcRtcEndpoint(file: File, hasSource: Boolean): Endpoint? = runCatching {
+        if (!hasSource) return null
+        val source = sidecarFile(file).readText().trim()
         if (!OlcRtcUri.isUri(source)) return null
         val olcRtc = OlcRtcUri.parse(source)
         Endpoint(tag = olcRtc.name, host = null, port = 0, type = "olcrtc")
     }.getOrNull()
 
     /**
-     * Pulls the first real outbound out of the profile's sing-box config. Profiles that
-     * have never been materialised on disk yet simply yield null.
+     * Pulls the first real outbound out of the profile's already-parsed sing-box config.
+     * Profiles that have never been materialised on disk yet simply yield null.
      */
-    private fun readEndpoint(profile: Profile): Endpoint? = runCatching {
-        val file = File(profile.typed.path)
-        if (!file.isFile) return null
-        val config = JSONObject(file.readText())
+    private fun readEndpoint(config: JSONObject?): Endpoint? {
+        if (config == null) return null
         val outbounds = config.optJSONArray("outbounds")
         if (outbounds != null) {
             for (i in 0 until outbounds.length()) {
@@ -800,8 +817,8 @@ object TarnServerRepository {
                 type = type,
             )
         }
-        null
-    }.getOrNull()
+        return null
+    }
 
     /** TCP connect time in milliseconds, or null when the endpoint refuses/times out. */
     suspend fun probe(entry: ServerEntry, timeoutMs: Int = 3000): Int? {

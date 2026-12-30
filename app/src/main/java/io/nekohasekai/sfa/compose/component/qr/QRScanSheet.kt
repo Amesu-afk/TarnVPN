@@ -272,7 +272,12 @@ private fun CameraPreview(
             view.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             viewModel.startCamera(lifecycleOwner, view)
         }
-        onDispose { }
+        onDispose {
+            // The lifecycle owner is the servers screen (still RESUMED under the sheet), so
+            // removing the sheet does not unbind the camera by itself. Stop it and release
+            // any torch the user left on.
+            viewModel.stopCamera()
+        }
     }
 
     Box(modifier = modifier) {

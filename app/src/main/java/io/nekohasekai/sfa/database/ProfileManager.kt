@@ -1,5 +1,6 @@
 package io.nekohasekai.sfa.database
 
+import android.util.AtomicFile
 import android.util.Log
 import androidx.room.Room
 import io.nekohasekai.sfa.Application
@@ -7,12 +8,35 @@ import io.nekohasekai.sfa.constant.Path
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 
 @Suppress("RedundantSuspendModifier")
 object ProfileManager {
     private const val TAG = "ProfileManager"
     private val callbacks = CopyOnWriteArrayList<() -> Unit>()
+
+    /**
+     * Serialises file-id prediction, config writes and row creation across every import
+     * path. TarnServerRepository shares this lock; before it existed, two concurrent imports
+     * could predict the same file id and overwrite each other's config.
+     */
+    val fileMutex = Mutex()
+
+    /** Atomic write for profile configs; AtomicFile restores the old bytes after a crash. */
+    fun writeConfigAtomically(file: File, content: String) {
+        file.parentFile?.mkdirs()
+        val atomicFile = AtomicFile(file)
+        val output = atomicFile.startWrite()
+        try {
+            output.write(content.toByteArray(Charsets.UTF_8))
+            atomicFile.finishWrite(output)
+        } catch (exception: Exception) {
+            atomicFile.failWrite(output)
+            throw exception
+        }
+    }
 
     fun registerCallback(callback: () -> Unit) {
         callbacks.add(callback)
@@ -33,7 +57,8 @@ object ProfileManager {
             )
             .addMigrations(ProfileDatabase.MIGRATION_1_2, ProfileDatabase.MIGRATION_2_3)
             .fallbackToDestructiveMigrationOnDowngrade()
-            .enableMultiInstanceInvalidation()
+            // Single-process app; the invalidation binder client is unnecessary and flaky
+            // under Robolectric.
             .setQueryExecutor { GlobalScope.launch { it.run() } }
             .build()
     }

@@ -176,10 +176,13 @@ object CountryDetector {
      */
     fun detect(displayName: String, tag: String?): String? {
         fromFlag(displayName)?.let { return it }
-        fromNames(displayName)?.let { return it }
-        fromCities(displayName)?.let { return it }
-        tag?.let(::fromNames)?.let { return it }
-        tag?.let(::fromCities)?.let { return it }
+        // Normalise once per input: the name and city tables both used to redo it.
+        val normalizedName = normalize(displayName)
+        fromNames(normalizedName)?.let { return it }
+        fromCities(normalizedName)?.let { return it }
+        val normalizedTag = tag?.let(::normalize)
+        normalizedTag?.let(::fromNames)?.let { return it }
+        normalizedTag?.let(::fromCities)?.let { return it }
 
         tag?.let { fromTag(it, freeText = false) }?.let { return it }
         // The display name is prose, so only the leading token is trusted here — see [fromTag].
@@ -217,20 +220,14 @@ object CountryDetector {
      * Matches [NAMES] on whole words rather than raw substrings, so a country name has to
      * stand on its own instead of turning up inside a longer word.
      */
-    private fun fromNames(raw: String): String? {
-        val normalized = normalize(raw)
-        return NAMES.entries.firstOrNull { normalized.contains(" ${it.key} ") }?.value
-    }
+    private fun fromNames(normalized: String): String? = NAMES.entries.firstOrNull { normalized.contains(" ${it.key} ") }?.value
 
     /**
      * Matches [CITIES] the same whole-word way as [fromNames]. A city is only evidence of
      * the country, which is why the map still pins the capital instead of inventing a city
      * coordinate for it.
      */
-    private fun fromCities(raw: String): String? {
-        val normalized = normalize(raw)
-        return CITIES.entries.firstOrNull { normalized.contains(" ${it.key} ") }?.value
-    }
+    private fun fromCities(normalized: String): String? = CITIES.entries.firstOrNull { normalized.contains(" ${it.key} ") }?.value
 
     /**
      * Splits `TestMiami` into `Test Miami` and `NYCServer` into `NYC Server`; without this,
@@ -246,14 +243,23 @@ object CountryDetector {
      * and the whole thing space-padded — so `" key "` tests for a whole word, and a two-word
      * key still matches across whatever separated it ("Hong, Kong" and "Hong-Kong" alike).
      */
-    private fun normalize(raw: String): String = raw
-        .replace(CAMEL_BOUNDARY, " ")
-        .lowercase()
-        .map { if (it.isLetterOrDigit()) it else ' ' }
-        .joinToString("")
-        .split(' ')
-        .filter { it.isNotEmpty() }
-        .joinToString(separator = " ", prefix = " ", postfix = " ")
+    private fun normalize(raw: String): String {
+        val split = raw.replace(CAMEL_BOUNDARY, " ").lowercase()
+        val out = StringBuilder(split.length + 2)
+        out.append(' ')
+        var pendingSpace = false
+        for (ch in split) {
+            if (ch.isLetterOrDigit()) {
+                if (pendingSpace && out.length > 1) out.append(' ')
+                pendingSpace = false
+                out.append(ch)
+            } else {
+                pendingSpace = true
+            }
+        }
+        out.append(' ')
+        return out.toString()
+    }
 
     /**
      * Reads a country code out of a structured tag like `de-ber-01` or `vpn-us-nyc`.

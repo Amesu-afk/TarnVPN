@@ -129,9 +129,11 @@ import io.nekohasekai.sfa.constant.Alert
 import io.nekohasekai.sfa.constant.ServiceMode
 import io.nekohasekai.sfa.constant.Status
 import io.nekohasekai.sfa.database.Settings
-import io.nekohasekai.sfa.ktx.hasPermission
 import io.nekohasekai.sfa.ktx.launchCustomTab
 import io.nekohasekai.sfa.tarn.TarnShell
+import io.nekohasekai.sfa.tarn.theme.DarkPalette
+import io.nekohasekai.sfa.tarn.theme.LightPalette
+import io.nekohasekai.sfa.tarn.theme.TarnColors
 import io.nekohasekai.sfa.tarn.theme.TarnTheme
 import io.nekohasekai.sfa.update.UpdateChecks
 import io.nekohasekai.sfa.update.UpdateState
@@ -158,23 +160,39 @@ class MainActivity :
          * restart; a wedge that outlives even that does not.
          */
         private const val SERVICE_STOP_WAIT_TICKS = 80
+
+        private const val KEY_ADVANCED_MODE = "tarn_advanced_mode"
     }
 
     private val connection = ServiceConnection(this, this)
     private lateinit var dashboardViewModel: DashboardViewModel
     private var currentServiceStatus by mutableStateOf(Status.Stopped)
+
+    /** False until the binding callback (or the process-wide mirror) reported a real status. */
+    private var serviceStatusKnown by mutableStateOf(false)
     private var serviceStartInProgress = false
+
+    private val tunnelStatusListener: (Status?) -> Unit = { status ->
+        if (status != null && !isDestroyed) {
+            serviceStatusKnown = true
+            currentServiceStatus = status
+            // External start (QS tile, watchdog, boot) while this Activity is alive: the
+            // binding was released on the previous Stopped, so reconnect to observe it.
+            if (status != Status.Stopped && !connection.isBound) connection.connect()
+            if (::dashboardViewModel.isInitialized) {
+                dashboardViewModel.updateServiceStatus(status)
+            }
+        }
+    }
     private var serviceStartJob: Job? = null
     private var currentAlert by mutableStateOf<Pair<Alert, String?>?>(null)
-    private var showLocationPermissionDialog by mutableStateOf(false)
-    private var showBackgroundLocationDialog by mutableStateOf(false)
     private var showImportProfileDialog by mutableStateOf(false)
     private var pendingImportProfile by mutableStateOf<Triple<String, String, String>?>(null)
     private var showImportLocalProfileDialog by mutableStateOf(false)
     private var pendingImportLocalProfileName by mutableStateOf<String?>(null)
     private var pendingImportLocalProfileUri by mutableStateOf<Uri?>(null)
     private var newProfileArgs by mutableStateOf(NewProfileArgs())
-    private var parseImportLocalProfileJob: Job? = null
+
     private var pendingIntentErrorMessage by mutableStateOf<String?>(null)
     private var pendingOpenUrl by mutableStateOf<String?>(null)
 
@@ -189,24 +207,6 @@ class MainActivity :
                 onServiceAlert(Alert.RequestNotificationPermission, null)
             } else {
                 startService0()
-            }
-        }
-
-    private val locationPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-            if (it) {
-                if (it && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    requestBackgroundLocationPermission()
-                } else {
-                    startService()
-                }
-            }
-        }
-
-    private val backgroundLocationPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-            if (it) {
-                startService()
             }
         }
 
@@ -225,6 +225,15 @@ class MainActivity :
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // A rotation recreates the Activity while the service is still alive. Seed from the
+        // process-wide mirror so the first frame does not push a false Stopped into the
+        // ViewModel, start a duplicate service, or resolve the server hostname off-tunnel.
+        BoxService.tunnelStatus?.let {
+            currentServiceStatus = it
+            serviceStatusKnown = true
+        }
+        advancedMode = savedInstanceState?.getBoolean(KEY_ADVANCED_MODE) ?: false
+        BoxService.addTunnelStatusListener(tunnelStatusListener)
 
         connection.reconnect()
         RemoteControlManager.restore()
@@ -235,6 +244,17 @@ class MainActivity :
         lifecycleScope.launch { UpdateChecks.runIfDue() }
 
         handleIntent(intent)
+
+        // TarnColors is applied from TarnTheme's SideEffect after the first composition, so
+        // the very first frame rendered with the default dark palette and flashed before
+        // switching to light. Seed the palette here before anything composes.
+        val initialDark = when (Settings.tarnThemeMode) {
+            Settings.THEME_MODE_LIGHT -> false
+            Settings.THEME_MODE_DARK -> true
+            else -> (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+        }
+        TarnColors.apply(if (initialDark) DarkPalette else LightPalette)
 
         setContent {
             // Held above TarnTheme rather than inside it: the picker on the protection
@@ -281,32 +301,40 @@ class MainActivity :
         // already running service. onStartCommand() returns immediately in that case, so the
         // button did nothing at all and only killing the app took the tunnel down.
         // Pushing from composition closes the window and keeps the two in step afterwards.
-        LaunchedEffect(currentServiceStatus) {
-            dashboardViewModel.updateServiceStatus(currentServiceStatus)
+        LaunchedEffect(currentServiceStatus, serviceStatusKnown) {
+            if (serviceStatusKnown) {
+                dashboardViewModel.updateServiceStatus(currentServiceStatus)
+            }
         }
 
         var showErrorDialog by remember { mutableStateOf(false) }
         var errorMessage by remember { mutableStateOf("") }
 
         // Service alerts (missing VPN permission, empty config, …) matter in both shells.
-        currentAlert?.let { (alertType, message) ->
-            ServiceAlertDialog(
-                alertType = alertType,
-                message = message,
-                onDismiss = { currentAlert = null },
-            )
-        }
-        if (showErrorDialog) {
-            SelectableMessageDialog(
-                title = stringResource(R.string.error_title),
-                message = errorMessage,
-                onDismiss = { showErrorDialog = false },
-            )
+        // In advanced mode SFAApp renders its own dialogs; showing them here too stacked two.
+        if (!advancedMode) {
+            currentAlert?.let { (alertType, message) ->
+                ServiceAlertDialog(
+                    alertType = alertType,
+                    message = message,
+                    onDismiss = { currentAlert = null },
+                )
+            }
+            if (showErrorDialog) {
+                SelectableMessageDialog(
+                    title = stringResource(R.string.error_title),
+                    message = errorMessage,
+                    onDismiss = { showErrorDialog = false },
+                )
+            }
         }
 
         // The connect button routes through DashboardViewModel, which asks for the service
-        // over the event bus rather than starting it directly.
-        LaunchedEffect(Unit) {
+        // over the event bus rather than starting it directly. SFAApp has its own collector
+        // for the advanced UI; keeping only one active prevents duplicate dialogs, tabs and
+        // service starts/reconnects.
+        LaunchedEffect(advancedMode) {
+            if (advancedMode) return@LaunchedEffect
             GlobalEventBus.events.collect { event ->
                 when (event) {
                     is UiEvent.RequestStartService -> startService()
@@ -322,8 +350,9 @@ class MainActivity :
             }
         }
 
-        LaunchedEffect(Unit) {
-            if (Settings.tarnAutoConnect &&
+        LaunchedEffect(serviceStatusKnown) {
+            if (serviceStatusKnown &&
+                Settings.tarnAutoConnect &&
                 Settings.selectedProfile != -1L &&
                 currentServiceStatus == Status.Stopped
             ) {
@@ -371,6 +400,7 @@ class MainActivity :
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIntent(intent)
     }
 
@@ -380,6 +410,9 @@ class MainActivity :
         }
         if (intent.categories?.contains("de.robv.android.xposed.category.MODULE_SETTINGS") == true) {
             pendingNavigationRoute.value = "settings/privilege"
+            // The privilege route belongs to the original navigation graph only; without
+            // switching shells the pending route was never consumed.
+            advancedMode = true
         }
         val uri = intent.data ?: return
         if (intent.action == Action.OPEN_URL) {
@@ -387,6 +420,7 @@ class MainActivity :
                 pendingOpenUrl = uri.toString()
             } else {
                 pendingIntentErrorMessage = getString(R.string.profile_url_https_required)
+                advancedMode = true
             }
             return
         }
@@ -398,32 +432,20 @@ class MainActivity :
             } catch (e: Exception) {
                 pendingIntentErrorMessage = e.message ?: "Failed to parse profile link"
             }
+            // The import dialog and its error message live in the original shell; without
+            // this the link silently did nothing in the default Tarn shell.
+            advancedMode = true
             return
         }
 
-        if (intent.action == Intent.ACTION_VIEW &&
-            (uri.scheme == ContentResolver.SCHEME_CONTENT || uri.scheme == ContentResolver.SCHEME_FILE)
-        ) {
-            parseImportLocalProfileJob?.cancel()
-            parseImportLocalProfileJob =
-                lifecycleScope.launch(Dispatchers.IO) {
-                    val importHandler = ProfileImportHandler(this@MainActivity)
-                    when (val result = importHandler.parseUri(uri)) {
-                        is ProfileImportHandler.UriParseResult.Success -> {
-                            withContext(Dispatchers.Main) {
-                                pendingImportLocalProfileName = result.name
-                                pendingImportLocalProfileUri = uri
-                                showImportLocalProfileDialog = true
-                            }
-                        }
-
-                        is ProfileImportHandler.UriParseResult.Error -> {
-                            withContext(Dispatchers.Main) {
-                                pendingIntentErrorMessage = result.message
-                            }
-                        }
-                    }
-                }
+        if (intent.action == Intent.ACTION_VIEW && uri.scheme == ContentResolver.SCHEME_CONTENT) {
+            // Ask first; the selected document is read and parsed only after the user confirms.
+            // Only content:// SAF grants are accepted here: a file:// path could point into
+            // app-private storage and make the importer read it on an external app's request.
+            pendingImportLocalProfileName = uri.lastPathSegment?.substringAfterLast('/') ?: uri.toString()
+            pendingImportLocalProfileUri = uri
+            showImportLocalProfileDialog = true
+            advancedMode = true
         }
     }
 
@@ -456,6 +478,15 @@ class MainActivity :
                     },
                     onFailed = {
                         serviceStartInProgress = false
+                        // The service never came up: don't leave startedByUser set, or the
+                        // watchdog and boot receiver keep retrying behind the user's back.
+                        val wasStopped = currentServiceStatus == Status.Stopped
+                        if (wasStopped) {
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                Settings.startedByUser = false
+                            }
+                        }
+                        onServiceAlert(Alert.StartService, null)
                     },
                 )
             }
@@ -618,25 +649,6 @@ class MainActivity :
                 message = errorMessage,
                 onDismiss = { showErrorDialog = false },
             )
-        }
-
-        // Handle location permission dialogs
-        if (showLocationPermissionDialog) {
-            LocationPermissionDialog(onConfirm = {
-                showLocationPermissionDialog = false
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    locationPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
-                }
-            }, onDismiss = { showLocationPermissionDialog = false })
-        }
-
-        if (showBackgroundLocationDialog) {
-            BackgroundLocationPermissionDialog(onConfirm = {
-                showBackgroundLocationDialog = false
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    backgroundLocationPermissionLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-                }
-            }, onDismiss = { showBackgroundLocationDialog = false })
         }
 
         // Handle import remote profile dialog
@@ -1398,12 +1410,14 @@ class MainActivity :
     }
 
     override fun onServiceStatusChanged(status: Status) {
+        serviceStatusKnown = true
         currentServiceStatus = status
         if (status != Status.Stopped) {
             serviceStartInProgress = false
         } else if (!serviceStartInProgress) {
             // A bound VpnService can outlive stopSelf(). Release it so Android tears down
-            // the platform network even when an allowed app still has bound sockets.
+            // the platform network even when an allowed app still has bound sockets. If the
+            // service is started externally later, the tunnel-status listener reconnects.
             connection.disconnect()
         }
         // Update service status in ViewModels
@@ -1418,33 +1432,7 @@ class MainActivity :
 
     override fun onServiceAlert(type: Alert, message: String?) {
         serviceStartInProgress = false
-        when (type) {
-            Alert.RequestLocationPermission -> {
-                return requestLocationPermission()
-            }
-
-            else -> {
-                currentAlert = Pair(type, message)
-            }
-        }
-    }
-
-    private fun requestLocationPermission() {
-        if (!hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) {
-            requestFineLocationPermission()
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            requestBackgroundLocationPermission()
-        }
-    }
-
-    private fun requestFineLocationPermission() {
-        // Show location permission dialog in Compose UI
-        showLocationPermissionDialog = true
-    }
-
-    private fun requestBackgroundLocationPermission() {
-        // Show background location permission dialog in Compose UI
-        showBackgroundLocationDialog = true
+        currentAlert = Pair(type, message)
     }
 
     private suspend fun restartServiceForApplyChange() {
@@ -1477,7 +1465,13 @@ class MainActivity :
         Log.w(TAG, "service did not stop in time, leaving it alone instead of restarting")
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_ADVANCED_MODE, advancedMode)
+    }
+
     override fun onDestroy() {
+        BoxService.removeTunnelStatusListener(tunnelStatusListener)
         serviceStartInProgress = false
         serviceStartJob?.cancel()
         serviceStartJob = null
@@ -1511,44 +1505,6 @@ class MainActivity :
             confirmButton = {
                 TextButton(onClick = onDismiss) {
                     Text(stringResource(R.string.ok))
-                }
-            },
-        )
-    }
-
-    @Composable
-    private fun LocationPermissionDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
-        AlertDialog(
-            onDismissRequest = onDismiss,
-            title = { Text(stringResource(R.string.location_permission_title)) },
-            text = { Text(stringResource(R.string.location_permission_description)) },
-            confirmButton = {
-                TextButton(onClick = onConfirm) {
-                    Text(stringResource(R.string.ok))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = onDismiss) {
-                    Text(stringResource(R.string.no_thanks))
-                }
-            },
-        )
-    }
-
-    @Composable
-    private fun BackgroundLocationPermissionDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
-        AlertDialog(
-            onDismissRequest = onDismiss,
-            title = { Text(stringResource(R.string.location_permission_title)) },
-            text = { Text(stringResource(R.string.location_permission_background_description)) },
-            confirmButton = {
-                TextButton(onClick = onConfirm) {
-                    Text(stringResource(R.string.ok))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = onDismiss) {
-                    Text(stringResource(R.string.no_thanks))
                 }
             },
         )

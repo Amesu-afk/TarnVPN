@@ -123,7 +123,7 @@ class GitHubUpdateChecker : Closeable {
                 continue
             }
             val metadata = runCatching { downloadMetadata(release) }.getOrNull() ?: continue
-            if (!isNewerThanCurrent(metadata.versionName)) {
+            if (!isNewerThanCurrent(metadata)) {
                 continue
             }
             val currentBest = selected
@@ -173,7 +173,18 @@ class GitHubUpdateChecker : Closeable {
         }
     }
 
-    private fun isNewerThanCurrent(versionName: String): Boolean = Libbox.compareSemver(versionName, BuildConfig.VERSION_NAME)
+    /**
+     * versionCode is the primary comparison: VERSION_NAME has four components on this
+     * track (1.14.4.1), which golang.org/x/mod/semver rejects, so a semver-only check
+     * silently skipped every release. The semver fallback keeps old metadata without a
+     * version_code usable.
+     */
+    internal fun isNewerThanCurrent(metadata: VersionMetadata): Boolean {
+        if (metadata.versionCode > 0) {
+            return metadata.versionCode > BuildConfig.VERSION_CODE
+        }
+        return Libbox.compareSemver(metadata.versionName, BuildConfig.VERSION_NAME)
+    }
 
     private fun isBetterVersion(version: VersionMetadata, other: VersionMetadata): Boolean {
         if (Libbox.compareSemver(version.versionName, other.versionName)) {

@@ -115,9 +115,10 @@
     <string name="tarn_direct_domains_invalid">Здесь нет домена. Ожидается что-то вроде example.com</string>
     <string name="tarn_direct_domains_remove">Удалить</string>
     <string name="tarn_shield_dns_tunnel">DNS через VPN</string>
+    <string name="tarn_shield_dns_tunnel_auto_desc">Авто: запросы к видеосервисам идут напрямую, мимо VPN</string>
     <string name="tarn_shield_dns_tunnel_desc">Вкл: DNS идёт через туннель, и тест DNS-leak показывает регион сервера — но под нагрузкой запросы медленнее. Выкл: быстрый прямой DNS (всё равно шифрованный), но тест покажет твой реальный регион</string>
     <string name="tarn_shield_ipv6">IPv6</string>
-    <string name="tarn_shield_ipv6_desc">Трафик IPv6 через туннель</string>
+    <string name="tarn_shield_ipv6_desc">Разрешить IPv6 для назначений — IPv6-трафик всё равно идёт через туннель</string>
     <string name="tarn_shield_fragment">Фрагментация TLS</string>
     <string name="tarn_shield_fragment_desc">Помогает при фильтрации TLS</string>
 
@@ -256,6 +257,7 @@
         <item quantity="other">обновлено %1$d дня назад</item>
     </plurals>
     <string name="tarn_update_not_configured">В этой сборке проверка обновлений ещё не настроена.</string>
+    <string name="tarn_update_vpn_active">Выключите VPN, чтобы проверить обновления.</string>
     <string name="tarn_apply_failed">Не удалось применить изменение к запущенному VPN.</string>
     <string name="tarn_shield_boot_autostart">Запуск при загрузке</string>
     <string name="tarn_shield_boot_autostart_desc">Поднимать VPN после перезагрузки, если он был включён до неё</string>

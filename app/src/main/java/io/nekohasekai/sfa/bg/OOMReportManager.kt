@@ -41,9 +41,14 @@ object OOMReportManager {
     private const val CMDLINE_FILE_NAME = "cmdline"
     private const val READ_MARKER_FILE_NAME = ".read"
     internal const val OOM_REPORTS_DIR_NAME = "oom_reports"
+    private const val CACHE_MAX_AGE_MS = 24L * 60 * 60 * 1000
 
-    private val timestampFormat = SimpleDateFormat("yyyy-MM-dd'T'HH-mm-ss", Locale.US).apply {
-        timeZone = TimeZone.getTimeZone("UTC")
+    // SimpleDateFormat is not thread-safe; refresh() and report creation can overlap.
+    // (Override initialValue() rather than ThreadLocal.withInitial — the latter is API 26.)
+    private val timestampFormat = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH-mm-ss", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
     }
 
     private lateinit var workingDir: File
@@ -102,12 +107,18 @@ object OOMReportManager {
                 file.name != GO_LOG_FILE_NAME &&
                 file.name != CMDLINE_FILE_NAME &&
                 file.name != READ_MARKER_FILE_NAME &&
-                file.name != ConfigRedaction.MARKER_FILE_NAME
+                file.name != ConfigRedaction.MARKER_FILE_NAME &&
+                isKnownProfileFile(file.name)
         }?.sortedBy { it.name }?.forEach { file ->
             files.add(OOMReportFile(OOMReportFile.Kind.PROFILE, file.name, file))
         }
         return files
     }
+
+    /** The core writes heap/goroutine/etc dumps as *.pb plus two runtime JSON files. */
+    private fun isKnownProfileFile(name: String): Boolean = name.endsWith(".pb") ||
+        name.endsWith(".runtime.json") ||
+        name.endsWith(".connections.json")
 
     fun loadFileContent(file: OOMReportFile): String {
         if (!file.file.exists()) return ""
@@ -131,6 +142,12 @@ object OOMReportManager {
 
     suspend fun delete(report: OOMReport) = withContext(Dispatchers.IO) {
         report.directory.deleteRecursively()
+        val cacheDir = File(Application.application.cacheDir, OOM_REPORTS_DIR_NAME)
+        cacheDir.listFiles()?.forEach { file ->
+            if (file.name == report.id || file.name.startsWith("${report.id}.")) {
+                runCatching { file.deleteRecursively() }
+            }
+        }
         val updated = _reports.value.filter { it.id != report.id }
         _reports.value = updated
         _unreadCount.value = updated.count { !it.isRead }
@@ -138,6 +155,7 @@ object OOMReportManager {
 
     suspend fun deleteAll() = withContext(Dispatchers.IO) {
         File(workingDir, OOM_REPORTS_DIR_NAME).deleteRecursively()
+        File(Application.application.cacheDir, OOM_REPORTS_DIR_NAME).deleteRecursively()
         _reports.value = emptyList()
         _unreadCount.value = 0
     }
@@ -154,7 +172,13 @@ object OOMReportManager {
         zipFile.delete()
         val strippedDir = File(cacheDir, report.id)
         strippedDir.deleteRecursively()
-        report.directory.copyRecursively(strippedDir, overwrite = true)
+        ConfigRedaction.copyReportFiles(report.directory, strippedDir) { file ->
+            val name = file.name
+            name == METADATA_FILE_NAME ||
+                name == CONFIG_FILE_NAME ||
+                name == GO_LOG_FILE_NAME ||
+                isKnownProfileFile(name)
+        }
         File(strippedDir, READ_MARKER_FILE_NAME).delete()
         File(strippedDir, ".config-redacted").delete()
         File(strippedDir, ConfigRedaction.MARKER_FILE_NAME).delete()
@@ -164,9 +188,23 @@ object OOMReportManager {
         if (!includeLog) {
             File(strippedDir, GO_LOG_FILE_NAME).delete()
         }
-        Libbox.createZipArchive(strippedDir.path, zipFile.path, useAgeEncryption)
-        ConfigRedaction.restrictPermissions(zipFile)
-        zipFile
+        try {
+            Libbox.createZipArchive(strippedDir.path, zipFile.path, useAgeEncryption)
+            ConfigRedaction.restrictPermissions(zipFile)
+            pruneCacheArtifacts(cacheDir, keepName = zipFile.name)
+            zipFile
+        } finally {
+            strippedDir.deleteRecursively()
+        }
+    }
+
+    private fun pruneCacheArtifacts(cacheDir: File, keepName: String) {
+        val cutoff = System.currentTimeMillis() - CACHE_MAX_AGE_MS
+        cacheDir.listFiles()?.forEach { file ->
+            if (file.name != keepName && file.lastModified() < cutoff) {
+                runCatching { file.deleteRecursively() }
+            }
+        }
     }
 
     private fun parseTimestamp(name: String): Date? {
@@ -177,7 +215,7 @@ object OOMReportManager {
             name
         }
         return try {
-            timestampFormat.parse(baseName)
+            timestampFormat.get()!!.parse(baseName)
         } catch (_: ParseException) {
             null
         }

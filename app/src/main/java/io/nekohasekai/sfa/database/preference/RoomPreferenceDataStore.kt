@@ -1,22 +1,73 @@
 package io.nekohasekai.sfa.database.preference
 
 import androidx.preference.PreferenceDataStore
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 @Suppress("MemberVisibilityCanBePrivate", "unused")
 open class RoomPreferenceDataStore(private val kvPairDao: KeyValueEntity.Dao) : PreferenceDataStore() {
-    fun getBoolean(key: String) = kvPairDao[key]?.boolean
+    // Settings are read from the Compose hot path and the service start path; every read
+    // used to run a synchronous SQLite query even when the value never changes. The app has
+    // a single process (no android:process in the manifest), so the whole table is preloaded
+    // once and updated write-through in memory. All DAO calls run on a dedicated thread so
+    // Room's main-thread guard does not have to be disabled for the app.
+    private val cacheLock = Any()
+    private val cache = HashMap<String, KeyValueEntity?>()
+    private val dbExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, DB_THREAD_NAME).apply { isDaemon = true }
+    }
 
-    fun getFloat(key: String) = kvPairDao[key]?.float
+    init {
+        val preload = dbExecutor.submit {
+            val entities = kvPairDao.all()
+            synchronized(cacheLock) {
+                cache.clear()
+                entities.forEach { entity -> cache[entity.key] = entity }
+            }
+        }
+        try {
+            preload.get(5, TimeUnit.SECONDS)
+        } catch (error: ExecutionException) {
+            throw (error.cause ?: error)
+        }
+    }
 
-    fun getInt(key: String) = kvPairDao[key]?.long?.toInt()
+    private fun cached(key: String): KeyValueEntity? = synchronized(cacheLock) { cache[key] }
 
-    fun getLong(key: String) = kvPairDao[key]?.long
+    private fun runDb(block: () -> Unit) {
+        if (Thread.currentThread().name == DB_THREAD_NAME) {
+            block()
+            return
+        }
+        try {
+            dbExecutor.submit(block).get()
+        } catch (error: ExecutionException) {
+            throw (error.cause ?: error)
+        }
+    }
 
-    fun getString(key: String) = kvPairDao[key]?.string
+    private fun write(entity: KeyValueEntity) {
+        synchronized(cacheLock) { cache[entity.key] = entity }
+        runDb { kvPairDao.put(entity) }
+    }
 
-    fun getStringSet(key: String) = kvPairDao[key]?.stringSet
+    fun getBoolean(key: String) = cached(key)?.boolean
 
-    fun reset() = kvPairDao.reset()
+    fun getFloat(key: String) = cached(key)?.float
+
+    fun getInt(key: String) = cached(key)?.long?.toInt()
+
+    fun getLong(key: String) = cached(key)?.long
+
+    fun getString(key: String) = cached(key)?.string
+
+    fun getStringSet(key: String) = cached(key)?.stringSet
+
+    fun reset() {
+        runDb { kvPairDao.reset() }
+        synchronized(cacheLock) { cache.clear() }
+    }
 
     override fun getBoolean(key: String, defValue: Boolean) = getBoolean(key) ?: defValue
 
@@ -39,42 +90,47 @@ open class RoomPreferenceDataStore(private val kvPairDao: KeyValueEntity.Dao) : 
     fun putLong(key: String, value: Long?) = if (value == null) remove(key) else putLong(key, value)
 
     override fun putBoolean(key: String, value: Boolean) {
-        kvPairDao.put(KeyValueEntity(key).put(value))
+        write(KeyValueEntity(key).put(value))
         fireChangeListener(key)
     }
 
     override fun putFloat(key: String, value: Float) {
-        kvPairDao.put(KeyValueEntity(key).put(value))
+        write(KeyValueEntity(key).put(value))
         fireChangeListener(key)
     }
 
     override fun putInt(key: String, value: Int) {
-        kvPairDao.put(KeyValueEntity(key).put(value.toLong()))
+        write(KeyValueEntity(key).put(value.toLong()))
         fireChangeListener(key)
     }
 
     override fun putLong(key: String, value: Long) {
-        kvPairDao.put(KeyValueEntity(key).put(value))
+        write(KeyValueEntity(key).put(value))
         fireChangeListener(key)
     }
 
     override fun putString(key: String, value: String?) = if (value == null) {
         remove(key)
     } else {
-        kvPairDao.put(KeyValueEntity(key).put(value))
+        write(KeyValueEntity(key).put(value))
         fireChangeListener(key)
     }
 
     override fun putStringSet(key: String, values: MutableSet<String>?) = if (values == null) {
         remove(key)
     } else {
-        kvPairDao.put(KeyValueEntity(key).put(values))
+        write(KeyValueEntity(key).put(values))
         fireChangeListener(key)
     }
 
     fun remove(key: String) {
-        kvPairDao.delete(key)
+        runDb { kvPairDao.delete(key) }
+        synchronized(cacheLock) { cache[key] = null }
         fireChangeListener(key)
+    }
+
+    private companion object {
+        private const val DB_THREAD_NAME = "settings-db"
     }
 
     private val listeners = HashSet<OnPreferenceDataStoreChangeListener>()
